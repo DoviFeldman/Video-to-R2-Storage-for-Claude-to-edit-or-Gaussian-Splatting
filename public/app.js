@@ -124,9 +124,11 @@ class StreamUploader {
     this.loop();
   }
 
-  get waitingBytes() {
-    return this.chunkBytes + this.queue.reduce((s, p) => s + p.data.byteLength, 0) + this.inFlight;
-  }
+  get waitingBytes() { return this.collectingBytes + this.sendingBytes; }
+  // Recorded but not yet a full 5 MB piece (R2 only takes pieces of exactly that size).
+  get collectingBytes() { return this.chunkBytes; }
+  // Full pieces (or the final piece) queued or on their way to R2.
+  get sendingBytes() { return this.queue.reduce((s, p) => s + p.data.byteLength, 0) + this.inFlight; }
 
   // MediaRecorder hands us Blobs; turn them into plain memory (never disk) in order.
   pushBlob(blob) {
@@ -383,10 +385,15 @@ function startPart() {
   rec.ondataavailable = (e) => {
     chunkCount++;
     bytes += e.data.size;
-    if (chunkCount <= 3 || chunkCount % 15 === 0) diag(`chunk ${chunkCount} ${e.data.size} B part ${n}`);
+    if (chunkCount <= 3 || chunkCount % 15 === 0) diag(`chunk ${chunkCount} ${e.data.size} B part ${n} | collecting ${mb(up.collectingBytes)} sending ${mb(up.sendingBytes)}`);
     up.pushBlob(e.data);
   };
-  rec.onstop = () => { if (!current || current.part === part) localStorage.removeItem("camRecording"); diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
+  rec.onstop = () => {
+    if (!current || current.part === part) localStorage.removeItem("camRecording");
+    const t0 = Date.now();
+    diag(`recorder stopped part ${n} after ${chunkCount} chunks | left to send ${mb(up.waitingBytes)}`);
+    up.finish().then(() => diag(`part ${n} fully uploaded ${((Date.now() - t0) / 1000).toFixed(1)} s after stopping`)).catch(() => {});
+  };
   rec.onerror = (e) => {
     const why = e.error && (e.error.name + " " + e.error.message) || "unknown";
     diag("recorder error: " + why);
@@ -541,11 +548,15 @@ function totalWaiting() {
 function updateStatus() {
   const el = $("status"), txt = $("statusText");
   const waiting = totalWaiting();
+  let collecting = 0, sending = 0;
+  for (const u of uploaders) { collecting += u.collectingBytes; sending += u.sendingBytes; }
   const files = [...fileJobs];
   el.className = "";
   let parts = [];
   if (!navigator.onLine) parts.push("Offline");
-  if (waiting > 0) parts.push(`⬆ ${mb(waiting)} waiting`);
+  // Recording fills a 5 MB piece, then sends it: the first number climbing to 5 and resetting is normal.
+  if (collecting > 0) parts.push(`next piece ${(collecting / 1048576).toFixed(1)}/5 MB`);
+  if (sending > 0) parts.push(`⬆ sending ${mb(sending)}`);
   if (files.length) {
     const sent = files.reduce((s, f) => s + f.sent, 0), size = files.reduce((s, f) => s + f.size, 0);
     parts.push(`${files.length} file${files.length > 1 ? "s" : ""} ${size ? Math.floor((sent / size) * 100) : 0}%`);
@@ -558,6 +569,7 @@ function updateStatus() {
   if (waiting > settings.warnMB * 1048576) {
     el.className = "bad";
     parts.push("upload is falling behind");
+    if (!updateStatus.warned) { updateStatus.warned = true; diag(`BACKLOG WARNING: ${mb(sending)} sending, ${mb(collecting)} collecting, online=${navigator.onLine}`); }
   } else if (!navigator.onLine || netTrouble) {
     el.className = "warn";
   }
