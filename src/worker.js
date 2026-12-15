@@ -112,7 +112,7 @@ async function authenticate(request, env, ctx) {
 }
 
 function cookieHeader(token, maxAge) {
-  return `${COOKIE}=${token}; Max-Age=${Math.max(0, Math.floor(maxAge))}; Path=/; Secure; HttpOnly; SameSite=Strict`;
+  return `${COOKIE}=${token}; Max-Age=${Math.max(0, Math.floor(maxAge))}; Path=/; Secure; HttpOnly; SameSite=Lax`;
 }
 
 // Owners: push the cookie's expiry out again on every visit. Guests: never renewed.
@@ -434,7 +434,7 @@ const PAIR_PAGE = `<!doctype html>
 <title>Camera</title>
 <style>
   html,body{margin:0;height:100%;background:#000;color:#f2f2f2;font:17px/1.4 -apple-system,system-ui,sans-serif}
-  main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;gap:18px}
+  main{min-height:100%;display:flex;visibility:hidden;flex-direction:column;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;gap:18px}
   h1{font-size:20px;font-weight:600;margin:0}
   p{margin:0;color:#aaa;text-align:center;max-width:22em}
   input{font:600 34px/1 ui-monospace,Menlo,monospace;letter-spacing:.12em;text-align:center;width:9ch;padding:14px 12px;border-radius:14px;border:1px solid #444;background:#111;color:#fff}
@@ -453,11 +453,16 @@ const PAIR_PAGE = `<!doctype html>
   <div id="msg" role="alert"></div>
 </main>
 <script>
-  // Opening the link from another app sends no SameSite=Strict cookie on that first request.
-  // A same-site check here catches that case and reloads once with the cookie.
+  // Stay blank while checking whether this device is already paired, so a paired phone never
+  // sees the code screen flash. (Old Strict cookies were not sent when opened from another app.)
+  var mainEl = document.querySelector("main");
+  function showForm() { mainEl.style.visibility = "visible"; document.getElementById("c").focus(); }
   if (!sessionStorage.getItem("camReloaded")) {
-    fetch("/api/me").then(function (r) { if (r.ok) { sessionStorage.setItem("camReloaded", "1"); location.replace("/"); } });
-  }
+    fetch("/api/me").then(function (r) {
+      if (r.ok) { sessionStorage.setItem("camReloaded", "1"); location.replace("/"); } else showForm();
+    }, showForm);
+    setTimeout(showForm, 4000);   // never stay blank if the network is slow
+  } else showForm();
   var c = document.getElementById("c"), b = document.getElementById("b"), msg = document.getElementById("msg");
   c.addEventListener("input", function () {
     var d = c.value.replace(/\\D/g, "").slice(0, 6);
@@ -474,6 +479,5 @@ const PAIR_PAGE = `<!doctype html>
       })
       .catch(function () { msg.textContent = "No connection. Try again."; b.disabled = false; });
   });
-  c.focus();
 </script>
 </body></html>`;

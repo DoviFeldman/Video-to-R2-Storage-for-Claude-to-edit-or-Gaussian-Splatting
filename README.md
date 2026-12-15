@@ -51,11 +51,12 @@ Each pause starts a **new file** instead of using the recorder's built-in pause.
 
 ### The session cookie
 
-- `__Host-cam`, with `HttpOnly; Secure; SameSite=Strict; Path=/`. The `__Host-` prefix means the browser only accepts it over HTTPS, for this exact host, on `/`.
+- `__Host-cam`, with `HttpOnly; Secure; SameSite=Lax; Path=/`. The `__Host-` prefix means the browser only accepts it over HTTPS, for this exact host, on `/`.
 - The server stores only a SHA-256 hash of the token. Every request (the page, its script, the API and each upload part) is checked against the database. Without a valid token you get the pairing page or a 401, and nothing else.
 - **Owners:** 400 days, which is Chrome's maximum cookie lifetime, renewed on each visit, so it never expires while you keep using it.
 - **Guests:** a hard expiry set by the owner. It is never renewed, and the server enforces it rather than trusting the cookie's lifetime.
-- **A catch with `SameSite=Strict`:** if you tap the link from another app, like Messages or Notes, the browser leaves the cookie off that first visit. So the pairing page first quietly checks `/api/me` from the same site, where the cookie *is* sent, and reloads once if you're already paired.
+- **Why `Lax` and not `Strict`:** we started with `Strict`. But opening the site from the home-screen icon or a link in another app counts as coming from outside, so the browser left the cookie off, and a paired phone saw the pairing screen flash on every launch. `Lax` sends the cookie on those top-level visits, but still not on cross-site form posts or embedded requests. Every API write also requires a custom `X-Cam: 1` header, which another site can't send without a CORS preflight that this site never allows. So cross-site request forgery stays blocked.
+- As a backup, the pairing page stays blank while it quietly checks `/api/me`. A paired device goes straight to the camera, and the code form only appears if the device really isn't paired.
 
 ### Installable app (PWA)
 

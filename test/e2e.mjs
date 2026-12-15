@@ -34,15 +34,17 @@ page.on("pageerror", (e) => log("PAGE ERROR:", e.message));
 log("pairing");
 const code = newCode("test-phone");
 await page.goto(BASE + "/");
-check(await page.locator("text=Pair this device").isVisible(), "unpaired visitor sees pairing page");
+await page.waitForFunction(() => document.querySelector("main") && document.querySelector("main").style.visibility === "visible", null, { timeout: 6000 }).catch(() => {});
+check(await page.locator("text=Pair this device").isVisible(), "unpaired visitor sees pairing page (after the quick check)");
 await page.fill("#c", code);
 await page.click("#b");
 await page.waitForSelector("#shutter", { timeout: 15000 });
 const cookie = (await ctx.cookies()).find((c) => c.name === "__Host-cam");
-check(cookie && cookie.httpOnly && cookie.secure && cookie.sameSite === "Strict" && cookie.path === "/", "cookie flags HttpOnly/Secure/Strict/Path=/");
+check(cookie && cookie.httpOnly && cookie.secure && cookie.sameSite === "Lax" && cookie.path === "/", "cookie flags HttpOnly/Secure/Lax/Path=/");
 check(cookie && cookie.expires - Date.now() / 1000 > 399 * 86400, "owner cookie lasts ~400 days");
 const p2 = await (await browser.newContext()).newPage();
 await p2.goto(BASE + "/");
+await p2.waitForSelector("#c", { state: "visible" });
 await p2.fill("#c", code); await p2.click("#b");
 await p2.waitForTimeout(1500);
 check(await p2.locator("#msg").innerText().then((t) => /wrong|expired/.test(t)), "a code works only once");
@@ -121,6 +123,12 @@ const tpSession = await page.evaluate(() => window.__cam.last.path);
 await page.screenshot({ path: S + "media/screen.png" });
 await page.waitForFunction(() => window.__cam.totalWaiting() === 0 && window.__cam.uploaders.size === 0, null, { timeout: 60000 });
 
+// ---- a paired device opening the site goes straight to the camera
+const p4 = await ctx.newPage();
+await p4.goto(BASE + "/");
+check(await p4.locator("#shutter").count() === 1 && await p4.locator("#c").count() === 0, "paired device opens straight to the camera");
+await p4.close();
+
 // ---- crash guard: a recording that never stopped makes the next visit skip that format.
 // (A reload counts as a normal close and clears the marker, so a crash is simulated with a second tab.)
 const before = (await page.evaluate(() => window.__cam.mimes)).videoMime;
@@ -147,6 +155,7 @@ await page.click("#settingsSheet [data-close]");
 const gctx = await browser.newContext({ permissions: ["camera", "microphone"] });
 const g = await gctx.newPage();
 await g.goto(BASE + "/");
+await g.waitForSelector("#c", { state: "visible" });
 await g.fill("#c", guestCode); await g.click("#b");
 await g.waitForSelector("#shutter");
 const gcookie = (await gctx.cookies()).find((c) => c.name === "__Host-cam");
