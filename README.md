@@ -78,6 +78,12 @@ notes/2026-12-15/160200_my-phone.md
 
 Folder and file names are local time, which sorts in recording order. `session.json` also records the time zone. Each object also stores the device name and both the phone's and the server's clock in its metadata.
 
+## Microphone boost
+
+Recording with echo cancellation off keeps voices natural. But on Android it also opens the microphone in a low-gain mode and ignores the browser's auto-gain, so recordings came out 30–45 dB quieter than the phone's own camera app. Very quiet audio also compresses worse, so boosting it later brings up hiss.
+
+The page therefore runs the microphone through Web Audio before recording: a gain stage (+24 dB by default; Off, +12 or +30 in Settings), then a fast limiter, so loud moments don't distort. In testing, a −43 dB signal (about the test phone's level) came out at −16 dB, and a loud signal was held to a −4 dB peak with no clipping. If the audio engine isn't running when you press record, the page records the raw microphone rather than silence, and logs it.
+
 ## Picking a video format
 
 This took real-phone testing to get right:

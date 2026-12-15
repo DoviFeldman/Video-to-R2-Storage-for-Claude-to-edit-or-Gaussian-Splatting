@@ -10,7 +10,7 @@ const SINGLE_PUT_MAX = 8 * 1024 * 1024;
 // ------------------------------------------------------------------ settings
 
 const settings = Object.assign(
-  { bitrate: 2500000, res: 1080, warnMB: 50, facing: "user", tpSpeed: 3, tpSize: 30, format: "auto" },
+  { bitrate: 2500000, res: 1080, warnMB: 50, facing: "user", tpSpeed: 3, tpSize: 30, format: "auto", micBoost: 24 },
   JSON.parse(localStorage.getItem("camSettings") || "{}")
 );
 const saveSettings = () => localStorage.setItem("camSettings", JSON.stringify(settings));
@@ -273,6 +273,7 @@ async function openCamera() {
   v.srcObject = stream;
   await v.play().catch(() => {});
   app.classList.toggle("mirror", settings.facing === "user");
+  buildAudio();
   startMeter();
   const vt = stream.getVideoTracks()[0];
   if (vt) {
@@ -283,27 +284,61 @@ async function openCamera() {
   $("codecInfo").textContent = `Recording as ${extFor(videoMime).toUpperCase()} (${videoMime || "unsupported"}), camera ${s.width || "?"}×${s.height || "?"} @ ${Math.round(s.frameRate || 0) || "?"} fps.`;
 }
 
-let meterCtx = null;
-function startMeter() {
+// Microphone boost. With echo cancellation off (for natural sound), Android opens the mic in a
+// low-gain mode and ignores autoGainControl: recordings came out 30-45 dB too quiet, and quiet
+// audio also compresses worse. So the mic goes through gain + a limiter before recording.
+let audioCtx = null, boostedTrack = null, meterAnalyser = null;
+function buildAudio() {
+  boostedTrack = null; meterAnalyser = null;
   try {
-    if (meterCtx) meterCtx.close();
-    meterCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const src = meterCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
-    const an = meterCtx.createAnalyser();
-    an.fftSize = 512;
-    src.connect(an);
-    const buf = new Uint8Array(an.fftSize);
-    const tick = () => {
-      if (mode === "audio") {
-        an.getByteTimeDomainData(buf);
-        let peak = 0;
-        for (const x of buf) peak = Math.max(peak, Math.abs(x - 128));
-        $("meterFill").style.width = Math.min(100, (peak / 128) * 140) + "%";
-      }
-      requestAnimationFrame(tick);
-    };
-    tick();
-  } catch {}
+    if (audioCtx) audioCtx.close().catch(() => {});
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+    const gain = audioCtx.createGain();
+    gain.gain.value = Math.pow(10, Number(settings.micBoost) / 20);
+    const limiter = audioCtx.createDynamicsCompressor();   // fast, hard compression: catches loud moments
+    limiter.threshold.value = -10; limiter.knee.value = 0; limiter.ratio.value = 20;
+    limiter.attack.value = 0.002; limiter.release.value = 0.2;
+    const out = audioCtx.createGain();
+    out.gain.value = 0.7;                                   // headroom so peaks stay below clipping
+    const dest = audioCtx.createMediaStreamDestination();
+    try { dest.channelCount = 1; } catch {}
+    src.connect(gain); gain.connect(limiter); limiter.connect(out); out.connect(dest);
+    meterAnalyser = audioCtx.createAnalyser();
+    meterAnalyser.fftSize = 512;
+    out.connect(meterAnalyser);
+    if (Number(settings.micBoost) > 0) boostedTrack = dest.stream.getAudioTracks()[0];
+  } catch (e) {
+    diag("mic boost unavailable, recording raw mic: " + e.message);
+  }
+}
+// The audio tracks to record: boosted if the boost is running, otherwise the raw mic.
+function recAudioTracks() { return boostedTrack ? [boostedTrack] : stream.getAudioTracks(); }
+// Browsers start audio suspended until a tap. Called from record / voice-note taps.
+async function audioReady() {
+  if (!audioCtx) return;
+  if (audioCtx.state !== "running") { try { await audioCtx.resume(); } catch {} }
+  if (boostedTrack && audioCtx.state !== "running") {
+    boostedTrack = null;
+    diag(`audio context ${audioCtx.state}: recording raw mic this time`);
+  }
+}
+
+let meterStarted = false;
+function startMeter() {
+  if (meterStarted) return;
+  meterStarted = true;
+  const buf = new Uint8Array(512);
+  const tick = () => {
+    if (mode === "audio" && meterAnalyser) {
+      meterAnalyser.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (const x of buf) peak = Math.max(peak, Math.abs(x - 128));
+      $("meterFill").style.width = Math.min(100, (peak / 128) * 140) + "%";
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
 }
 
 // ------------------------------------------------------------------ recording
@@ -356,6 +391,8 @@ async function startSession() {
     voiceNotes: [],
     mime: mode === "video" ? videoMime : audioMime,
   };
+  await audioReady();
+  diag(`mic: ${boostedTrack ? "boost +" + settings.micBoost + " dB" : "raw"} (audio ${audioCtx ? audioCtx.state : "none"})`);
   await acquireWakeLock();
   showBanner("Keep the screen on and stay in this tab. Locking the phone or switching apps stops the recording.", 5000);
   startPart();
@@ -365,7 +402,7 @@ function startPart() {
   const isVideo = session.mode === "video";
   const mime = isVideo ? videoMime : audioMime;
   if (!mime) { showBanner("This browser can't record here."); return; }
-  const src = isVideo ? stream : new MediaStream(stream.getAudioTracks());
+  const src = isVideo ? new MediaStream([...stream.getVideoTracks(), ...recAudioTracks()]) : new MediaStream(recAudioTracks());
   const opts = { mimeType: mime, audioBitsPerSecond: 128000 };
   if (isVideo) opts.videoBitsPerSecond = Number(settings.bitrate);
   let rec;
@@ -519,6 +556,7 @@ document.addEventListener("visibilitychange", () => {
     if (state === "recording") interrupted("You left the app.");
   } else if (session) {
     acquireWakeLock();
+    if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
   }
 });
 
@@ -653,7 +691,8 @@ async function toggleVoice() {
   const target = session || lastFinishedSession;
   const st = stamp();
   const chunks = [];
-  const rec = new MediaRecorder(new MediaStream(stream.getAudioTracks()), { mimeType: audioMime, audioBitsPerSecond: 96000 });
+  await audioReady();
+  const rec = new MediaRecorder(new MediaStream(recAudioTracks()), { mimeType: audioMime, audioBitsPerSecond: 96000 });
   voice = { rec, chunks, st, target };
   let chain = Promise.resolve();
   rec.ondataavailable = (e) => { if (e.data.size) chain = chain.then(() => e.data.arrayBuffer()).then((b) => chunks.push(new Uint8Array(b))); };
@@ -771,6 +810,11 @@ $("btnSettings").addEventListener("click", () => openSheet("settingsSheet"));
 $("setBitrate").value = String(settings.bitrate);
 $("setRes").value = String(settings.res);
 $("setWarn").value = String(settings.warnMB);
+$("setMic").value = String(settings.micBoost);
+$("setMic").addEventListener("change", (e) => {
+  settings.micBoost = Number(e.target.value); saveSettings();
+  if (state === "idle" && stream) buildAudio();
+});
 $("setFormat").value = settings.format;
 $("setFormat").addEventListener("change", async (e) => {
   settings.format = e.target.value; saveSettings();
