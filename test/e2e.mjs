@@ -67,21 +67,21 @@ await page.click("#btnPause");
 check(await page.locator("#btnDeleteLast").isVisible(), "delete-last button shows when paused");
 await sleep(2000);
 log("record part 2 (to be deleted)");
-await page.click("#shutter");
+check(await page.locator("#btnPause span").innerText() === "Resume", "right button says Resume while paused");
+await page.click("#btnPause");
 await sleep(8000);
 await page.click("#btnPause");
 await page.click("#btnDeleteLast");
 log("record part 3");
-await page.click("#shutter");
+await page.click("#btnPause");
 await sleep(20000);
 await page.click("#btnPause");
 // voice note while paused, attached to this recording
-check(await page.locator("#btnDone").boundingBox().then((b) => b.x < 150), "Done is on the left while paused");
-await page.click("#btnNotesPaused");
+await page.click("#btnNotes");
 await page.click("#btnVoice"); await sleep(4000); await page.click("#btnVoice");
 await sleep(1500);
 await page.click("#notesSheet [data-close]");
-await page.click("#btnDone");
+await page.click("#shutter");   // middle button finishes
 const sessionPath = await page.evaluate(() => window.__cam.last.path);
 log("session", sessionPath);
 await page.waitForFunction(() => window.__cam.totalWaiting() === 0 && window.__cam.uploaders.size === 0, null, { timeout: 120000 });
@@ -116,10 +116,20 @@ await page.click("#scriptSheet [data-close]");
 await page.click("#shutter"); await sleep(3000);
 const tpMoved = await page.evaluate(() => document.getElementById("prompterText").style.transform);
 check(/translateY\(-\d/.test(tpMoved), `teleprompter scrolls while recording (${tpMoved})`);
-await page.click("#btnPause"); await page.click("#btnDone");
+await page.click("#btnPause"); await page.click("#shutter");
 const tpSession = await page.evaluate(() => window.__cam.last.path);
 await page.screenshot({ path: S + "media/screen.png" });
 await page.waitForFunction(() => window.__cam.totalWaiting() === 0 && window.__cam.uploaders.size === 0, null, { timeout: 60000 });
+
+// ---- crash guard: a recording that never stopped makes the next visit skip that format.
+// (A reload counts as a normal close and clears the marker, so a crash is simulated with a second tab.)
+const before = (await page.evaluate(() => window.__cam.mimes)).videoMime;
+await page.evaluate((m) => localStorage.setItem("camRecording", m), before);
+const p3 = await ctx.newPage();
+await p3.goto(BASE + "/"); await p3.waitForSelector("#shutter"); await sleep(1500);
+const after = (await p3.evaluate(() => window.__cam.mimes)).videoMime;
+check(after && after !== before, `crash guard switches format (${before} -> ${after})`);
+await p3.evaluate(() => localStorage.removeItem("camBadMimes")); await p3.close();
 
 // ---- guests
 await page.click("#btnSettings");
@@ -146,7 +156,7 @@ check(!(await g.locator("#guestSection").isVisible()), "guest does not see guest
 const gTry = await g.evaluate(() => fetch("/api/guest-codes", { method: "POST", headers: { "X-Cam": "1", "Content-Type": "application/json" }, body: JSON.stringify({ seconds: 86400 }) }).then((r) => r.status));
 check(gTry === 403, `guest cannot create codes (HTTP ${gTry})`);
 // guest records a short clip
-await g.click("#shutter"); await sleep(6000); await g.click("#btnPause"); await g.click("#btnDone");
+await g.click("#shutter"); await sleep(6000); await g.click("#shutter");
 await g.waitForFunction(() => window.__cam.totalWaiting() === 0 && window.__cam.uploaders.size === 0, null, { timeout: 60000 });
 check(true, "guest recorded and uploaded");
 const guestSession = await g.evaluate(() => window.__cam.last.path);

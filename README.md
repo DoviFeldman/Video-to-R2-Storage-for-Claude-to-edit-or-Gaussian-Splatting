@@ -7,6 +7,7 @@ It is the "capture" end of a bigger setup: footage lands in R2, then Claude (an 
 ## What it does
 
 - **Camera first.** Open the page and you're looking at the camera. Tap the red button to record. Video only, no photos.
+- **Buttons.** The middle button starts a recording and finishes it. The right button pauses and resumes.
 - **Pause, and throw away the last part.** Pause ends the current part. While paused you can delete it, as many times back as you like, then resume. Every part has start and end timestamps, so everything can be put in order later.
 - **Teleprompter overlay.** Paste a script, and it scrolls while you record and stops when you pause. Speed and text size are adjustable. It is only drawn on screen and never ends up in the video.
 - **Audio mode** for audio-only recordings.
@@ -76,6 +77,18 @@ notes/2026-12-15/160200_my-phone.md
 
 Folder and file names are local time, which sorts in recording order. `session.json` also records the time zone. Each object also stores the device name and both the phone's and the server's clock in its metadata.
 
+## Picking a video format
+
+This took real-phone testing to get right:
+
+1. **MP4 on Android** (Chrome's newer MP4 recorder) crashed the page as soon as recording started or stopped.
+2. **WebM with VP8** worked, but VP8 is encoded by the phone's CPU in software. At 1080×1920 the phone managed only **2.7 frames per second**, a slideshow, although the sound was perfect.
+3. **H.264 inside WebM** uses the phone's hardware video encoder without the MP4 writer. In testing it held a steady 30 fps with no gaps, even while uploading.
+
+So the order is: Apple devices use MP4 (H.264). Everything else uses H.264-in-WebM, then VP8 (capped at 720p so the CPU can keep up), then MP4.
+
+**Crash guard:** while a recording runs, the page notes the format in local storage, and clears the note when the recorder stops or the tab closes normally. If a visit starts and the note is still there, the last recording crashed. The page then skips that whole format family (every spelling of H.264-in-WebM, for example) and shows a short message. Choosing a format by hand in Settings resets this.
+
 ## Diagnostics
 
 The page reports its own events (no audio or video) to the server: which format it chose, the browser, when recording starts and stops, chunk sizes, confirmed parts, retries and any JavaScript errors. Each line is sent right away with `keepalive`, so the last lines still arrive if the tab crashes. Read them with `bin/cam logs` (they're kept for 14 days). The Worker also has Cloudflare's Workers Logs turned on for server-side errors.
@@ -84,11 +97,11 @@ The page reports its own events (no audio or video) to the server: which format 
 
 `test/e2e.mjs` drives real Chrome with a fake camera and microphone. It checks pairing (including single use), cookie flags and lifetimes, recording with pauses, deleting a part, voice and written notes, file uploads (small and multipart), the teleprompter, guest codes and guest limits, and that missing or forged tokens get nothing. `test/analyze.py` checks recordings for frame gaps, audio holes and decode errors.
 
-All of those checks pass. One finding worth knowing:
+All of those checks pass. One finding worth knowing, from before H.264 became the default:
 
 - On a 1-CPU, 1 GB VPS running Chrome with a software video encoder, the video froze for about 1.5 s whenever a 5 MB part was sent.
-- A control test showed it isn't this code: a plain 5 MB upload, with none of this code involved, causes the same freeze on that machine, and recording without uploading is smooth.
-- Phones encode video in dedicated hardware and have several cores, so we don't expect this on a phone, but run a real recording through `analyze.py` to check.
+- A control test showed it is not the upload code itself: a plain 5 MB upload, with none of this code involved, caused the same freeze while the software encoder was running.
+- It turned out to be the software VP8/VP9 encoder competing for the CPU. With H.264 the same test on the same machine runs at a steady 30 fps with no gaps.
 - Every part also holds its first frame for about half a second while the browser's recorder starts.
 
 ## Setup
@@ -132,8 +145,7 @@ You can link these as plain `pair`, `unpair` and `list-devices` commands. Add `-
 
 - Phone browsers stop recording when the screen locks or you switch apps. The page keeps the screen awake, pauses cleanly if that happens, and keeps everything recorded so far.
 - If the browser tab is closed while parts are still waiting, those parts are lost, because they only existed in memory. That is the trade-off for never writing recordings to the phone. The status line shows when everything is safely uploaded.
-- **Format:** Android and desktop Chrome record **WebM** (VP8 + Opus). Apple devices record **MP4** (H.264). Settings has a switch to force either.
-  - Why: Chrome on Android only recently gained MP4 recording, and on a real phone it crashed the page every time a recording started or stopped. WebM recording in Chrome has been reliable for years.
+- **Format** (also covered under "Picking a video format" above): Apple devices record MP4; Android and Chrome record H.264 inside WebM. Settings can force a format.
   - Browser-made WebM files don't store their total length in the header. ffmpeg handles them fine; remux with `-c copy` if a tool wants the duration.
 
 ## Files

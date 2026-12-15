@@ -90,7 +90,7 @@ function flushDiag() {
 }
 window.addEventListener("error", (e) => diag(`ERROR ${e.message} @${(e.filename || "").split("/").pop()}:${e.lineno}`));
 window.addEventListener("unhandledrejection", (e) => diag(`REJECTION ${e.reason && (e.reason.stack || e.reason.message) || e.reason}`));
-window.addEventListener("pagehide", () => { diag(`pagehide state=${typeof state !== "undefined" ? state : "?"}`); flushDiag(); });
+window.addEventListener("pagehide", () => { localStorage.removeItem("camRecording"); diag(`pagehide state=${typeof state !== "undefined" ? state : "?"}`); flushDiag(); });
 
 let netTrouble = false;
 const markTrouble = () => { netTrouble = true; };
@@ -256,7 +256,8 @@ function extFor(mime) {
 
 async function openCamera() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
-  const h = settings.res;
+  // Software encoders can't keep up with 1080p on phones: cap them at 720p.
+  const h = isSoftwareCodec(videoMime) && /Android|Mobile/.test(navigator.userAgent) ? Math.min(settings.res, 720) : settings.res;
   const w = Math.round(h * 16 / 9);
   stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: settings.facing, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } },
@@ -312,14 +313,16 @@ function setState(s) {
   state = s;
   app.dataset.state = s;
   const idle = s === "idle", rec = s === "recording", paused = s === "paused";
-  $("btnNotes").hidden = !idle;
-  $("btnNotesPaused").hidden = !paused;
-  $("btnPause").hidden = !rec;
+  $("btnNotes").hidden = rec;
+  $("btnPause").hidden = idle;
+  $("btnPause").querySelector("span").textContent = paused ? "Resume" : "Pause";
+  $("btnPause").setAttribute("aria-label", paused ? "Resume" : "Pause");
+  $("pauseIcon").toggleAttribute("hidden", paused);
+  $("resumeIcon").toggleAttribute("hidden", !paused);
   $("btnUpload").hidden = !idle;
-  $("btnDone").hidden = idle;
   $("btnDeleteLast").hidden = !(paused && session && session.parts.some((p) => !p.deleted));
   $("btnFlip").disabled = !idle;
-  $("shutter").setAttribute("aria-label", rec ? "Pause" : paused ? "Resume" : "Record");
+  $("shutter").setAttribute("aria-label", idle ? "Record" : "Finish recording");
   updateTimer();
   tpOnState();
 }
@@ -378,9 +381,10 @@ function startPart() {
     if (chunkCount <= 3 || chunkCount % 15 === 0) diag(`chunk ${chunkCount} ${e.data.size} B part ${n}`);
     up.pushBlob(e.data);
   };
-  rec.onstop = () => { diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
+  rec.onstop = () => { localStorage.removeItem("camRecording"); diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
   rec.onerror = (e) => { diag("recorder error: " + (e.error && (e.error.name + " " + e.error.message) || "unknown")); interrupted("Recording error: " + (e.error && e.error.message || "unknown")); };
   diag(`start part ${n}: ${mime} ${opts.videoBitsPerSecond || ""} bps`);
+  localStorage.setItem("camRecording", mime);
   try { rec.start(1000); }   // a chunk every second, so little is ever held back
   catch (e) { diag("rec.start failed: " + e.message); showBanner("Could not start recording: " + e.message); }
   current = { rec, up, part };
@@ -708,7 +712,6 @@ document.querySelectorAll(".sheet").forEach((sh) => {
 
 const openNotes = () => { $("voiceTarget").textContent = voiceTargetText(); openSheet("notesSheet"); };
 $("btnNotes").addEventListener("click", openNotes);
-$("btnNotesPaused").addEventListener("click", openNotes);
 $("btnSettings").addEventListener("click", () => openSheet("settingsSheet"));
 
 $("setBitrate").value = String(settings.bitrate);
@@ -716,7 +719,9 @@ $("setRes").value = String(settings.res);
 $("setWarn").value = String(settings.warnMB);
 $("setFormat").value = settings.format;
 $("setFormat").addEventListener("change", async (e) => {
-  settings.format = e.target.value; saveSettings(); chooseFormats();
+  settings.format = e.target.value; saveSettings();
+  localStorage.removeItem("camBadMimes");    // a manual choice resets the crash guard
+  chooseFormats();
   if (state === "idle") await openCamera().catch(() => {});
 });
 $("setBitrate").addEventListener("change", (e) => { settings.bitrate = Number(e.target.value); saveSettings(); });
@@ -753,11 +758,9 @@ $("btnGuest").addEventListener("click", async () => {
 
 $("shutter").addEventListener("click", async () => {
   if (state === "idle") await startSession();
-  else if (state === "recording") pause();
-  else if (state === "paused") resume();
+  else finishSession();
 });
-$("btnPause").addEventListener("click", pause);
-$("btnDone").addEventListener("click", finishSession);
+$("btnPause").addEventListener("click", () => (state === "recording" ? pause() : resume()));
 $("btnDeleteLast").addEventListener("click", deleteLastPart);
 $("btnFlip").addEventListener("click", async () => {
   if (state !== "idle") return;
@@ -781,20 +784,45 @@ function notPaired() {
 
 const IS_APPLE = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) && !/Chrome|CriOS|Android/.test(navigator.userAgent) || /iPhone|iPad|iPod/.test(navigator.userAgent);
 const MP4_VIDEO = ["video/mp4;codecs=avc1.42E01F,mp4a.40.2", "video/mp4;codecs=avc1.4d0028,mp4a.40.2", "video/mp4"];
-const WEBM_VIDEO = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm"];
+// H.264 inside WebM: uses the phone's hardware video encoder, without Chrome's newer MP4 writer.
+const WEBM_H264 = ["video/webm;codecs=h264,opus", "video/webm;codecs=avc1,opus", "video/x-matroska;codecs=avc1,opus"];
+// VP8/VP9 are encoded in software on most phones: fine at 720p, too slow at 1080p (2.7 fps on a real phone).
+const WEBM_SOFT = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm"];
 const MP4_AUDIO = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4"];
 const WEBM_AUDIO = ["audio/webm;codecs=opus", "audio/webm"];
 
-// Android Chrome's MP4 recorder is new and crashed on a real phone; its WebM recorder is
-// long-proven. Apple devices record MP4 (H.264). "format" in Settings can force either.
+// Order of preference. Apple: MP4 (H.264). Others: H.264 in WebM, then VP8 at 720p, then MP4
+// (Chrome's MP4 recorder crashed the page on a real Android phone). Settings can force one.
+const isSoftwareCodec = (m) => /vp8|vp9/.test(m) || m === "video/webm";
+const badMimes = () => JSON.parse(localStorage.getItem("camBadMimes") || "[]");
 function chooseFormats() {
-  const wantMp4 = settings.format === "mp4" || (settings.format === "auto" && IS_APPLE);
-  videoMime = pickMime(wantMp4 ? [...MP4_VIDEO, ...WEBM_VIDEO] : [...WEBM_VIDEO, ...MP4_VIDEO]);
-  audioMime = pickMime(wantMp4 ? [...MP4_AUDIO, ...WEBM_AUDIO] : [...WEBM_AUDIO, ...MP4_AUDIO]);
+  const order = {
+    h264: [...WEBM_H264, ...MP4_VIDEO, ...WEBM_SOFT],
+    vp8: [...WEBM_SOFT, ...WEBM_H264, ...MP4_VIDEO],
+    mp4: [...MP4_VIDEO, ...WEBM_H264, ...WEBM_SOFT],
+    auto: IS_APPLE ? [...MP4_VIDEO, ...WEBM_H264, ...WEBM_SOFT] : [...WEBM_H264, ...WEBM_SOFT, ...MP4_VIDEO],
+  }[settings.format] || [];
+  const bad = badMimes();
+  videoMime = pickMime(order.filter((m) => !bad.includes(m)));
+  const audio = IS_APPLE || settings.format === "mp4" ? [...MP4_AUDIO, ...WEBM_AUDIO] : [...WEBM_AUDIO, ...MP4_AUDIO];
+  audioMime = pickMime(audio.filter((m) => !bad.includes(m)));
+}
+// Crash guard: remember the format while a recording runs. If the page dies without the
+// recorder stopping (a crash), the next visit skips that format.
+function crashGuardCheck() {
+  const was = localStorage.getItem("camRecording");
+  if (!was) return;
+  localStorage.removeItem("camRecording");
+  // Skip the whole family (e.g. every H.264-in-WebM spelling), not just the one name.
+  const family = [WEBM_H264, WEBM_SOFT, MP4_VIDEO].find((f) => f.includes(was)) || [was];
+  localStorage.setItem("camBadMimes", JSON.stringify([...new Set([...badMimes(), ...family])]));
+  diag(`previous recording with ${was} never stopped (crash?) - skipping that format from now on`);
+  setTimeout(() => showBanner("The last recording crashed, so this phone will use a different video format now.", 8000), 500);
 }
 
 (async function init() {
   sessionStorage.removeItem("camReloaded");
+  crashGuardCheck();
   chooseFormats();
   tpRender();
   setState("idle");

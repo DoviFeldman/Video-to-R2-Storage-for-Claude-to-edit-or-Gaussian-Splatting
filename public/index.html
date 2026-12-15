@@ -68,15 +68,11 @@
     </div>
     <button id="btnDeleteLast" class="pill danger" hidden>Delete last part</button>
     <div class="row">
-      <!-- idle: Notes | Record | Upload   recording: Done | Pause | Pause   paused: Done | Resume | Notes -->
+      <!-- idle: Notes | Record | Upload   recording: - | Finish | Pause   paused: Notes | Finish | Resume -->
       <div class="slot left">
         <button id="btnNotes" class="round" aria-label="Notes">
           <svg viewBox="0 0 24 24"><path d="M5 4h10l4 4v12H5z"/><path d="M8 11h8M8 15h8M8 7h5"/></svg>
           <span>Notes</span>
-        </button>
-        <button id="btnDone" class="round" aria-label="Finish recording" hidden>
-          <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" stroke-width="2.5"/></svg>
-          <span>Done</span>
         </button>
       </div>
       <button id="shutter" aria-label="Record"><span></span></button>
@@ -86,12 +82,9 @@
           <span>Upload</span>
         </button>
         <button id="btnPause" class="round" aria-label="Pause" hidden>
-          <svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+          <svg id="pauseIcon" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+          <svg id="resumeIcon" viewBox="0 0 24 24" hidden><circle cx="12" cy="12" r="6" fill="#ff3b30" stroke="none"/></svg>
           <span>Pause</span>
-        </button>
-        <button id="btnNotesPaused" class="round" hidden aria-label="Notes">
-          <svg viewBox="0 0 24 24"><path d="M5 4h10l4 4v12H5z"/><path d="M8 11h8M8 15h8M8 7h5"/></svg>
-          <span>Notes</span>
         </button>
       </div>
     </div>
@@ -152,8 +145,9 @@
       </label>
       <label class="field">Recording format
         <select id="setFormat">
-          <option value="auto">Automatic (WebM on Android, MP4 on iPhone)</option>
-          <option value="webm">WebM</option>
+          <option value="auto">Automatic (best for this phone)</option>
+          <option value="h264">WebM, H.264 (hardware)</option>
+          <option value="vp8">WebM, VP8 (software, 720p)</option>
           <option value="mp4">MP4</option>
         </select>
       </label>
