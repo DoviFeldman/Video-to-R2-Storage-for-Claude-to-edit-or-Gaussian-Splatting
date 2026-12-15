@@ -397,6 +397,7 @@ function startPart() {
   };
   diag(`start part ${n}: ${mime} ${opts.videoBitsPerSecond || ""} bps`);
   localStorage.setItem("camRecording", mime);
+  flushDiag();   // send now: if this format crashes the page, this line still arrives
   try { rec.start(1000); }   // a chunk every second, so little is ever held back
   catch (e) { diag("rec.start failed: " + e.message); showBanner("Could not start recording: " + e.message); }
   current = { rec, up, part };
