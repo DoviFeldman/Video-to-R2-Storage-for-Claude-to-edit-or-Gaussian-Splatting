@@ -76,6 +76,10 @@ notes/2026-12-15/160200_my-phone.md
 
 Folder and file names are local time, which sorts in recording order. `session.json` also records the time zone. Each object also stores the device name and both the phone's and the server's clock in its metadata.
 
+## Diagnostics
+
+The page reports its own events (no audio or video) to the server: which format it chose, the browser, when recording starts and stops, chunk sizes, confirmed parts, retries and any JavaScript errors. Each line is sent right away with `keepalive`, so the last lines still arrive if the tab crashes. Read them with `bin/cam logs` (they're kept for 14 days). The Worker also has Cloudflare's Workers Logs turned on for server-side errors.
+
 ## Testing, and what it showed
 
 `test/e2e.mjs` drives real Chrome with a fake camera and microphone. It checks pairing (including single use), cookie flags and lifetimes, recording with pauses, deleting a part, voice and written notes, file uploads (small and multipart), the teleprompter, guest codes and guest limits, and that missing or forged tokens get nothing. `test/analyze.py` checks recordings for frame gaps, audio holes and decode errors.
@@ -117,6 +121,7 @@ Then pair your phone:
 bin/cam pair my-phone        # prints a code, valid 10 minutes
 bin/cam list-devices
 bin/cam unpair my-phone
+bin/cam logs 100         # the page's own event log, for debugging
 ```
 
 You can link these as plain `pair`, `unpair` and `list-devices` commands. Add `--local` to any of them to work against `wrangler dev` instead of the live database.
@@ -127,7 +132,9 @@ You can link these as plain `pair`, `unpair` and `list-devices` commands. Add `-
 
 - Phone browsers stop recording when the screen locks or you switch apps. The page keeps the screen awake, pauses cleanly if that happens, and keeps everything recorded so far.
 - If the browser tab is closed while parts are still waiting, those parts are lost, because they only existed in memory. That is the trade-off for never writing recordings to the phone. The status line shows when everything is safely uploaded.
-- iPhones record H.264 MP4. Chrome on desktop Linux records VP9 inside MP4. Both play in ffmpeg-based tools.
+- **Format:** Android and desktop Chrome record **WebM** (VP8 + Opus). Apple devices record **MP4** (H.264). Settings has a switch to force either.
+  - Why: Chrome on Android only recently gained MP4 recording, and on a real phone it crashed the page every time a recording started or stopped. WebM recording in Chrome has been reliable for years.
+  - Browser-made WebM files don't store their total length in the header. ffmpeg handles them fine; remux with `-c copy` if a tool wants the duration.
 
 ## Files
 
@@ -135,6 +142,6 @@ You can link these as plain `pair`, `unpair` and `list-devices` commands. Add `-
 |---|---|
 | `src/worker.js` | The Worker: session checks, pairing, guest codes, uploads, and the pairing page |
 | `public/` | The camera page (`index.html`, `app.js`, `style.css`), manifest and icons |
-| `schema.sql` | D1 tables: devices, codes, rate-limit counters, uploads |
+| `schema.sql` | D1 tables: devices, codes, rate-limit counters, uploads, diagnostics log |
 | `bin/cam`, `bin/cam.mjs` | The `pair` / `unpair` / `list-devices` command line |
 | `test/` | Browser end-to-end test and recording analyzer |

@@ -90,7 +90,15 @@ switch (cmd) {
       access: r.guest_seconds ? `${Math.round(r.guest_seconds / 3600)} h` : "owner" })));
     break;
   }
+  case "logs": {
+    // cam logs [count]   the page's own event log, newest last
+    const n = Math.min(1000, Number(rest[0]) || 80);
+    const rows = d1(`SELECT * FROM (SELECT id, ts, device, line FROM client_logs ORDER BY id DESC LIMIT ${n}) ORDER BY id`);
+    if (!rows.length) { console.log("No log lines."); break; }
+    for (const r of rows) console.log(`${when(r.ts)}  ${r.device}  ${r.line}`);
+    break;
+  }
   default:
-    console.log("usage: cam pair <device-name> | cam unpair <device-name> | cam list-devices | cam codes   [--local]");
+    console.log("usage: cam pair <device-name> | cam unpair <device-name> | cam list-devices | cam codes | cam logs [n]   [--local]");
     process.exit(cmd ? 1 : 0);
 }

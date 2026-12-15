@@ -60,6 +60,8 @@ const sampler = setInterval(async () => { try { backlog.push(await page.evaluate
 
 log("record part 1");
 await page.click("#shutter");
+await sleep(1500);
+check(await page.locator("#btnPause").boundingBox().then((b) => b.x > 250), "Pause is on the right while recording");
 await sleep(40000);
 await page.click("#btnPause");
 check(await page.locator("#btnDeleteLast").isVisible(), "delete-last button shows when paused");
@@ -74,7 +76,8 @@ await page.click("#shutter");
 await sleep(20000);
 await page.click("#btnPause");
 // voice note while paused, attached to this recording
-await page.click("#btnNotes");
+check(await page.locator("#btnDone").boundingBox().then((b) => b.x < 150), "Done is on the left while paused");
+await page.click("#btnNotesPaused");
 await page.click("#btnVoice"); await sleep(4000); await page.click("#btnVoice");
 await sleep(1500);
 await page.click("#notesSheet [data-close]");
@@ -159,6 +162,8 @@ check(st2.status() === 401, `forged token: /api/me is 401 (${st2.status()})`);
 const st3 = await anon.request.post(BASE + "/api/uploads", { ...forged, data: {} });
 check(st3.status() === 401, `forged token: upload is 401 (${st3.status()})`);
 
+const logs = await page.evaluate(() => fetch("/api/log", { method: "POST", headers: { "X-Cam": "1", "Content-Type": "application/json" }, body: JSON.stringify({ lines: ["test log line"] }) }).then((r) => r.status)).catch(() => 0);
+check(logs === 200, "diagnostics endpoint accepts lines");
 writeFileSync(S + "media/result.json", JSON.stringify({ sessionPath, tpSession, guestSession, mimes }, null, 2));
 await browser.close();
 log(failures ? `${failures} FAILURES` : "all browser checks passed");

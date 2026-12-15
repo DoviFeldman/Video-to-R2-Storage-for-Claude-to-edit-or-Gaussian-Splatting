@@ -20,3 +20,6 @@ database_id = "YOUR-D1-DATABASE-ID"     # printed by `wrangler d1 create camera`
 
 [vars]
 OWNER_SESSION_DAYS = "400"
+
+[observability]
+enabled = true            # Workers Logs: server errors are kept and searchable in the dashboard

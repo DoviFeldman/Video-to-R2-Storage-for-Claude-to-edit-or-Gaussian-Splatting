@@ -10,7 +10,7 @@ const SINGLE_PUT_MAX = 8 * 1024 * 1024;
 // ------------------------------------------------------------------ settings
 
 const settings = Object.assign(
-  { bitrate: 2500000, res: 1080, warnMB: 50, facing: "user", tpSpeed: 3, tpSize: 30 },
+  { bitrate: 2500000, res: 1080, warnMB: 50, facing: "user", tpSpeed: 3, tpSize: 30, format: "auto" },
   JSON.parse(localStorage.getItem("camSettings") || "{}")
 );
 const saveSettings = () => localStorage.setItem("camSettings", JSON.stringify(settings));
@@ -58,13 +58,39 @@ async function withRetry(fn, onWait) {
   for (let attempt = 0; ; attempt++) {
     try { return await fn(); }
     catch (e) {
-      if (!retryable(e)) throw e;
+      if (!retryable(e)) { diag(`request failed for good: ${e.message}`); throw e; }
+      if (attempt < 3 || attempt % 10 === 0) diag(`request retry ${attempt}: ${e.message}`);
       onWait && onWait(e);
       const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
       await Promise.race([sleep(delay), new Promise((r) => window.addEventListener("online", r, { once: true }))]);
     }
   }
 }
+
+// ------------------------------------------------------------------ diagnostics
+
+// Small event log sent to the server (no media, just what happened), so a problem on the
+// phone can be read afterwards with `cam logs`. Sent right away with keepalive, so the last
+// lines still arrive if the tab crashes or is closed.
+const diagQueue = [];
+let diagTimer = null;
+function diag(msg) {
+  const line = `${new Date().toISOString().slice(11, 23)} ${msg}`.slice(0, 500);
+  diagQueue.push(line);
+  if (diagQueue.length > 200) diagQueue.shift();
+  clearTimeout(diagTimer);
+  diagTimer = setTimeout(flushDiag, 300);
+}
+function flushDiag() {
+  if (!diagQueue.length || !me) return;
+  const lines = diagQueue.splice(0, 20);
+  fetch("/api/log", { method: "POST", keepalive: true, headers: { "X-Cam": "1", "Content-Type": "application/json" },
+    body: JSON.stringify({ lines }) }).catch(() => {});
+  if (diagQueue.length) diagTimer = setTimeout(flushDiag, 300);
+}
+window.addEventListener("error", (e) => diag(`ERROR ${e.message} @${(e.filename || "").split("/").pop()}:${e.lineno}`));
+window.addEventListener("unhandledrejection", (e) => diag(`REJECTION ${e.reason && (e.reason.stack || e.reason.message) || e.reason}`));
+window.addEventListener("pagehide", () => { diag(`pagehide state=${typeof state !== "undefined" ? state : "?"}`); flushDiag(); });
 
 let netTrouble = false;
 const markTrouble = () => { netTrouble = true; };
@@ -161,6 +187,7 @@ class StreamUploader {
           { "Content-Type": "application/octet-stream" }), markTrouble);
         if (this.cancelled) break;
         this.etags.push({ partNumber: res.partNumber, etag: res.etag });
+        diag(`part ${p.n}${p.last ? " (last)" : ""} confirmed ${p.data.byteLength} B for ${this.path.split("/").pop()}`);
         this.inFlight = 0;       // R2 confirmed it: drop our copy
         p.data = null;
         netTrouble = false;
@@ -285,7 +312,8 @@ function setState(s) {
   state = s;
   app.dataset.state = s;
   const idle = s === "idle", rec = s === "recording", paused = s === "paused";
-  $("btnNotes").hidden = rec;
+  $("btnNotes").hidden = !idle;
+  $("btnNotesPaused").hidden = !paused;
   $("btnPause").hidden = !rec;
   $("btnUpload").hidden = !idle;
   $("btnDone").hidden = idle;
@@ -333,7 +361,7 @@ function startPart() {
   if (isVideo) opts.videoBitsPerSecond = Number(settings.bitrate);
   let rec;
   try { rec = new MediaRecorder(src, opts); }
-  catch (e) { showBanner("Could not start recording: " + e.message); return; }
+  catch (e) { diag("MediaRecorder constructor failed: " + e.message); showBanner("Could not start recording: " + e.message); return; }
 
   const st = stamp();
   const n = session.parts.length + 1;
@@ -344,10 +372,17 @@ function startPart() {
   const up = new StreamUploader({ prefix: "camera", path: part.path, mime, clientTime: st.iso });
   part.up = up;
   session.parts.push(part);
-  rec.ondataavailable = (e) => up.pushBlob(e.data);
-  rec.onstop = () => { up.finish(); };
-  rec.onerror = (e) => interrupted("Recording error: " + (e.error && e.error.message || "unknown"));
-  rec.start(1000);            // a chunk every second, so little is ever held back
+  let chunkCount = 0;
+  rec.ondataavailable = (e) => {
+    chunkCount++;
+    if (chunkCount <= 3 || chunkCount % 15 === 0) diag(`chunk ${chunkCount} ${e.data.size} B part ${n}`);
+    up.pushBlob(e.data);
+  };
+  rec.onstop = () => { diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
+  rec.onerror = (e) => { diag("recorder error: " + (e.error && (e.error.name + " " + e.error.message) || "unknown")); interrupted("Recording error: " + (e.error && e.error.message || "unknown")); };
+  diag(`start part ${n}: ${mime} ${opts.videoBitsPerSecond || ""} bps`);
+  try { rec.start(1000); }   // a chunk every second, so little is ever held back
+  catch (e) { diag("rec.start failed: " + e.message); showBanner("Could not start recording: " + e.message); }
   current = { rec, up, part };
   setState("recording");
 }
@@ -363,6 +398,7 @@ function stopPart() {
 
 function pause() {
   if (state !== "recording") return;
+  diag("pause");
   stopPart();
   setState("paused");
 }
@@ -385,6 +421,7 @@ async function deleteLastPart() {
 
 async function finishSession() {
   if (!session) return;
+  diag("done");
   stopPart();
   const s = session;
   session = null;
@@ -424,6 +461,7 @@ function interrupted(msg) {
 }
 
 document.addEventListener("visibilitychange", () => {
+  diag(`visibility ${document.hidden ? "hidden" : "visible"} state=${state}`);
   if (document.hidden) {
     if (state === "recording") interrupted("You left the app.");
   } else if (session) {
@@ -668,12 +706,19 @@ document.querySelectorAll(".sheet").forEach((sh) => {
   sh.addEventListener("click", (e) => { if (e.target === sh || e.target.hasAttribute("data-close")) sh.hidden = true; });
 });
 
-$("btnNotes").addEventListener("click", () => { $("voiceTarget").textContent = voiceTargetText(); openSheet("notesSheet"); });
+const openNotes = () => { $("voiceTarget").textContent = voiceTargetText(); openSheet("notesSheet"); };
+$("btnNotes").addEventListener("click", openNotes);
+$("btnNotesPaused").addEventListener("click", openNotes);
 $("btnSettings").addEventListener("click", () => openSheet("settingsSheet"));
 
 $("setBitrate").value = String(settings.bitrate);
 $("setRes").value = String(settings.res);
 $("setWarn").value = String(settings.warnMB);
+$("setFormat").value = settings.format;
+$("setFormat").addEventListener("change", async (e) => {
+  settings.format = e.target.value; saveSettings(); chooseFormats();
+  if (state === "idle") await openCamera().catch(() => {});
+});
 $("setBitrate").addEventListener("change", (e) => { settings.bitrate = Number(e.target.value); saveSettings(); });
 $("setWarn").addEventListener("change", (e) => { settings.warnMB = Number(e.target.value); saveSettings(); });
 $("setRes").addEventListener("change", async (e) => {
@@ -734,18 +779,23 @@ function notPaired() {
 
 // ------------------------------------------------------------------ start
 
+const IS_APPLE = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent) && !/Chrome|CriOS|Android/.test(navigator.userAgent) || /iPhone|iPad|iPod/.test(navigator.userAgent);
+const MP4_VIDEO = ["video/mp4;codecs=avc1.42E01F,mp4a.40.2", "video/mp4;codecs=avc1.4d0028,mp4a.40.2", "video/mp4"];
+const WEBM_VIDEO = ["video/webm;codecs=vp8,opus", "video/webm;codecs=vp9,opus", "video/webm"];
+const MP4_AUDIO = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4"];
+const WEBM_AUDIO = ["audio/webm;codecs=opus", "audio/webm"];
+
+// Android Chrome's MP4 recorder is new and crashed on a real phone; its WebM recorder is
+// long-proven. Apple devices record MP4 (H.264). "format" in Settings can force either.
+function chooseFormats() {
+  const wantMp4 = settings.format === "mp4" || (settings.format === "auto" && IS_APPLE);
+  videoMime = pickMime(wantMp4 ? [...MP4_VIDEO, ...WEBM_VIDEO] : [...WEBM_VIDEO, ...MP4_VIDEO]);
+  audioMime = pickMime(wantMp4 ? [...MP4_AUDIO, ...WEBM_AUDIO] : [...WEBM_AUDIO, ...MP4_AUDIO]);
+}
+
 (async function init() {
   sessionStorage.removeItem("camReloaded");
-  videoMime = pickMime([
-    "video/mp4;codecs=avc1.640028,mp4a.40.2",
-    "video/mp4;codecs=avc1.4d0028,mp4a.40.2",
-    "video/mp4;codecs=avc1.42E01F,mp4a.40.2",
-    "video/mp4",
-    "video/webm;codecs=vp9,opus",
-    "video/webm;codecs=vp8,opus",
-    "video/webm",
-  ]);
-  audioMime = pickMime(["audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/webm;codecs=opus", "audio/webm"]);
+  chooseFormats();
   tpRender();
   setState("idle");
   updateStatus();
@@ -756,9 +806,12 @@ function notPaired() {
       : `Guest access until ${new Date(me.expires_at * 1000).toLocaleString()}.`;
     $("guestSection").hidden = me.role !== "owner";
   } catch { return; }
+  diag(`page loaded: ${navigator.userAgent} | video=${videoMime} audio=${audioMime} | ${screen.width}x${screen.height} mem=${navigator.deviceMemory || "?"}GB standalone=${matchMedia("(display-mode: standalone)").matches}`);
   try {
     await openCamera();
+    diag("camera: " + $("codecInfo").textContent);
   } catch (e) {
+    diag("camera failed: " + e.message);
     showBanner("Camera or microphone blocked: " + e.message + ". Allow access in the browser settings and reload.", 15000);
   }
 })();

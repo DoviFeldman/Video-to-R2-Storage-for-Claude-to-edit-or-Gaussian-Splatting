@@ -72,6 +72,7 @@ async function route(request, env, ctx) {
     return res;
   }
   if (path === "/api/guest-codes" && method === "POST") return createGuestCode(request, env, dev);
+  if (path === "/api/log" && method === "POST") return clientLog(request, env, dev);
   if (path === "/api/uploads" && method === "POST") return createUpload(request, env, dev);
   if (path === "/api/objects" && method === "PUT") return putObject(request, env, dev, url);
 
@@ -200,6 +201,20 @@ async function createGuestCode(request, env, dev) {
     }
   }
   return json({ error: "try again" }, 500);
+}
+
+// The page's own event log (no media), read with `cam logs`. Kept 14 days.
+async function clientLog(request, env, dev) {
+  let body = {};
+  try { body = await request.json(); } catch {}
+  const lines = (Array.isArray(body.lines) ? body.lines : []).slice(0, 20).map((l) => String(l).slice(0, 500));
+  if (!lines.length) return json({ ok: true });
+  const now = nowS();
+  const stmt = env.DB.prepare("INSERT INTO client_logs (ts, device, line) VALUES (?, ?, ?)");
+  const batch = lines.map((l) => stmt.bind(now, dev.name, l));
+  if (Math.random() < 0.02) batch.push(env.DB.prepare("DELETE FROM client_logs WHERE ts < ?").bind(now - 14 * DAY));
+  await env.DB.batch(batch);
+  return json({ ok: true });
 }
 
 // ---------------------------------------------------------------- uploads

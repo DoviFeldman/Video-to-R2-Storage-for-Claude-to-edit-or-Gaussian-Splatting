@@ -5,7 +5,10 @@ def probe(f):
 for f in sys.argv[1:]:
     print("==", f.split("/")[-1])
     j = probe(f)
-    fmt = j["format"]; print(f"  container {fmt['format_name']} dur {float(fmt['duration']):.2f}s  avg bitrate {int(fmt.get('bit_rate',0))/1e6:.2f} Mbps")
+    fmt = j["format"]; import os
+    size = int(fmt.get('size', os.path.getsize(f)))
+    dur = float(fmt['duration']) if 'duration' in fmt else None   # browser WebM has no duration in its header
+    print(f"  container {fmt['format_name']} dur {f'{dur:.2f}s' if dur else 'not stored (normal for browser WebM)'}  size {size/1e6:.2f} MB")
     for s in j["streams"]:
         print(f"  {s['codec_type']}: {s['codec_name']} {s.get('profile','')} {s.get('width','')}x{s.get('height','')} {s.get('sample_rate','')}Hz dur {s.get('duration')}")
     # video frame timing
@@ -14,6 +17,7 @@ for f in sys.argv[1:]:
     if pts:
         d = [b-a for a,b in zip(pts,pts[1:])]
         big = [x for x in d if x > 0.1]
+        print(f"  avg bitrate {os.path.getsize(f)*8/(pts[-1]-pts[0]+1e-9)/1e6:.2f} Mbps")
         print(f"  video frames {len(pts)}  span {pts[-1]-pts[0]:.2f}s  fps {len(pts)/(pts[-1]-pts[0]+1e-9):.2f}  max gap {max(d)*1000:.0f}ms  gaps>100ms: {len(big)}")
     # audio continuity
     out = subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","packet=pts_time,duration_time","-of","csv=p=0",f],capture_output=True,text=True).stdout.split()

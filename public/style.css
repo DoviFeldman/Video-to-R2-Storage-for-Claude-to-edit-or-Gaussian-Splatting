@@ -82,7 +82,8 @@ svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width:
 
 #shutter { width: 80px; height: 80px; border-radius: 50%; border: 5px solid #fff; display: grid; place-items: center; }
 #shutter span { width: 64px; height: 64px; border-radius: 50%; background: var(--red); transition: all .18s ease; }
-#app[data-state="recording"] #shutter span { width: 30px; height: 30px; border-radius: 7px; }
+/* while recording the big button pauses, so it shows pause bars */
+#app[data-state="recording"] #shutter span { width: 30px; height: 32px; border-radius: 3px; background: linear-gradient(90deg, var(--red) 0 36%, transparent 36% 64%, var(--red) 64%); }
 #app[data-mode="audio"] #shutter { border-color: #ff8a80; }
 
 .pill { padding: 11px 20px; border-radius: 999px; font-weight: 600; background: var(--glass); }

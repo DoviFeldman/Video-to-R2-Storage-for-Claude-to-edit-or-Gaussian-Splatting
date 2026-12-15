@@ -40,3 +40,12 @@ CREATE TABLE IF NOT EXISTS uploads (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS uploads_key ON uploads(key);
+
+-- The page's own event log (no media), for debugging problems on phones. Read with `cam logs`.
+CREATE TABLE IF NOT EXISTS client_logs (
+  id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts     INTEGER NOT NULL,
+  device TEXT NOT NULL,
+  line   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS client_logs_ts ON client_logs(ts);
