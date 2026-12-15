@@ -1,0 +1,22 @@
+name = "camera"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+# account_id comes from the CLOUDFLARE_ACCOUNT_ID environment variable (kept out of git).
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = true          # every request, including the page and its JS, passes the session check
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "YOUR-R2-BUCKET"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "camera"
+database_id = "YOUR-D1-DATABASE-ID"     # printed by `wrangler d1 create camera`
+
+[vars]
+OWNER_SESSION_DAYS = "400"

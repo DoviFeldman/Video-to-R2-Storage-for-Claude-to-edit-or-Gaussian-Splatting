@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Camera</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="Camera">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="app" data-state="idle" data-mode="video">
+
+  <video id="preview" playsinline muted autoplay></video>
+  <div id="audioView" aria-hidden="true">
+    <div class="meter"><div id="meterFill"></div></div>
+    <div class="audio-label">Audio only</div>
+  </div>
+
+  <!-- Teleprompter -->
+  <section id="prompter" hidden>
+    <div id="prompterViewport"><div id="prompterText"></div></div>
+    <div class="prompter-controls">
+      <button id="tpPlay" class="chip" aria-label="Start or stop scrolling">▶</button>
+      <button id="tpSlower" class="chip" aria-label="Slower">−</button>
+      <span id="tpSpeed" class="chip-label">speed 3</span>
+      <button id="tpFaster" class="chip" aria-label="Faster">+</button>
+      <button id="tpSmaller" class="chip" aria-label="Smaller text">A−</button>
+      <button id="tpBigger" class="chip" aria-label="Bigger text">A+</button>
+      <button id="tpRestart" class="chip" aria-label="Back to top">⤒</button>
+      <button id="tpEdit" class="chip">Edit</button>
+    </div>
+  </section>
+
+  <!-- Top bar -->
+  <header id="top">
+    <button id="btnSettings" class="icon" aria-label="Settings">
+      <svg viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+    </button>
+    <div id="timerBox">
+      <span id="recDot"></span><span id="timer">00:00</span><span id="partLabel"></span>
+    </div>
+    <div class="top-right">
+      <button id="btnPrompter" class="icon text" aria-label="Teleprompter">Aa</button>
+      <button id="btnFlip" class="icon" aria-label="Switch camera">
+        <svg viewBox="0 0 24 24"><path d="M20 7h-3l-2-3H9L7 7H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1Z"/><path d="M9 13.5a3 3 0 0 1 5.2-2M15 12.5a3 3 0 0 1-5.2 2"/><path d="M14.5 9.5v2h-2M9.5 16.5v-2h2"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="status" role="status"><span id="statusText"></span></div>
+  <div id="banner" role="alert" hidden></div>
+
+  <!-- Bottom controls -->
+  <footer id="bottom">
+    <div id="modes">
+      <button data-mode="video" class="mode on">VIDEO</button>
+      <button data-mode="audio" class="mode">AUDIO</button>
+    </div>
+    <button id="btnDeleteLast" class="pill danger" hidden>Delete last part</button>
+    <div class="row">
+      <div class="slot left">
+        <button id="btnNotes" class="round" aria-label="Notes">
+          <svg viewBox="0 0 24 24"><path d="M5 4h10l4 4v12H5z"/><path d="M8 11h8M8 15h8M8 7h5"/></svg>
+          <span>Notes</span>
+        </button>
+        <button id="btnPause" class="round" aria-label="Pause" hidden>
+          <svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+          <span>Pause</span>
+        </button>
+      </div>
+      <button id="shutter" aria-label="Record"><span></span></button>
+      <div class="slot right">
+        <button id="btnUpload" class="round" aria-label="Upload video or image">
+          <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+          <span>Upload</span>
+        </button>
+        <button id="btnDone" class="round" aria-label="Finish recording" hidden>
+          <svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" stroke-width="2.5"/></svg>
+          <span>Done</span>
+        </button>
+      </div>
+    </div>
+    <input id="filePick" type="file" accept="video/*,image/*" multiple hidden>
+  </footer>
+
+  <!-- Notes sheet -->
+  <div id="notesSheet" class="sheet" hidden>
+    <div class="sheet-body">
+      <div class="sheet-head"><h2>Notes</h2><button class="close" data-close>Close</button></div>
+      <h3>Voice note</h3>
+      <p id="voiceTarget" class="hint"></p>
+      <button id="btnVoice" class="pill rec">● Record voice note</button>
+      <ul id="voiceList" class="list"></ul>
+      <h3>Written notes</h3>
+      <p class="hint">General notes, saved separately from recordings.</p>
+      <textarea id="noteText" rows="7" placeholder="Type notes…"></textarea>
+      <button id="btnSaveNote" class="pill primary">Save note</button>
+      <p id="noteMsg" class="hint"></p>
+    </div>
+  </div>
+
+  <!-- Teleprompter script editor -->
+  <div id="scriptSheet" class="sheet" hidden>
+    <div class="sheet-body">
+      <div class="sheet-head"><h2>Teleprompter script</h2><button class="close" data-close>Done</button></div>
+      <textarea id="scriptText" rows="14" placeholder="Paste or type what you want to say…"></textarea>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div id="settingsSheet" class="sheet" hidden>
+    <div class="sheet-body">
+      <div class="sheet-head"><h2>Settings</h2><button class="close" data-close>Close</button></div>
+      <p id="whoami" class="hint"></p>
+      <h3>Video quality</h3>
+      <label class="field">Bitrate
+        <select id="setBitrate">
+          <option value="1500000">1.5 Mbps (less data)</option>
+          <option value="2500000">2.5 Mbps (default)</option>
+          <option value="4000000">4 Mbps</option>
+          <option value="6000000">6 Mbps (best)</option>
+        </select>
+      </label>
+      <label class="field">Resolution
+        <select id="setRes">
+          <option value="720">720p</option>
+          <option value="1080">1080p</option>
+        </select>
+      </label>
+      <label class="field">Warn when waiting to upload is over
+        <select id="setWarn">
+          <option value="25">25 MB</option>
+          <option value="50">50 MB</option>
+          <option value="100">100 MB</option>
+          <option value="200">200 MB</option>
+        </select>
+      </label>
+      <p class="hint" id="codecInfo"></p>
+
+      <section id="guestSection" hidden>
+        <h3>Guest access</h3>
+        <p class="hint">Makes a one-time code. It must be used within 30 minutes. Guests can record and upload, nothing else.</p>
+        <div class="chips" id="guestLen">
+          <button class="chip on" data-sec="86400">1 day</button>
+          <button class="chip" data-sec="604800">7 days</button>
+          <button class="chip" data-sec="2592000">30 days</button>
+          <button class="chip" data-sec="custom">Custom</button>
+        </div>
+        <div id="guestCustom" class="field-row" hidden>
+          <input id="guestNum" type="number" min="1" value="3" inputmode="numeric">
+          <select id="guestUnit"><option value="3600">hours</option><option value="86400" selected>days</option></select>
+        </div>
+        <input id="guestLabel" type="text" maxlength="40" placeholder="Label (optional), e.g. Sam">
+        <button id="btnGuest" class="pill primary">Create guest code</button>
+        <div id="guestOut" hidden>
+          <div id="guestCode"></div>
+          <p id="guestInfo" class="hint"></p>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+</body>
+</html>

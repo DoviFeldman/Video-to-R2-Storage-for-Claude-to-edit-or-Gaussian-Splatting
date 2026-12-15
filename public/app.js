@@ -1,0 +1,767 @@
+"use strict";
+// Camera page. Recordings live only in memory: each piece is cut into exact
+// fixed-size parts, sent to R2 through the Worker, and dropped as soon as R2 confirms it.
+
+const $ = (id) => document.getElementById(id);
+const app = $("app");
+const PART_SIZE = 5 * 1024 * 1024;           // R2: every part except the last must be exactly this size
+const SINGLE_PUT_MAX = 8 * 1024 * 1024;
+
+// ------------------------------------------------------------------ settings
+
+const settings = Object.assign(
+  { bitrate: 2500000, res: 1080, warnMB: 50, facing: "user", tpSpeed: 3, tpSize: 30 },
+  JSON.parse(localStorage.getItem("camSettings") || "{}")
+);
+const saveSettings = () => localStorage.setItem("camSettings", JSON.stringify(settings));
+
+// ------------------------------------------------------------------ helpers
+
+const pad = (n, w = 2) => String(n).padStart(w, "0");
+function stamp(d = new Date()) {
+  return {
+    date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+    time: `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`,
+    iso: isoLocal(d),
+  };
+}
+function isoLocal(d) {
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? "+" : "-";
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}${sign}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+}
+const slug = (s) => String(s || "device").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "device";
+const mb = (b) => (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + " MB";
+const fmtTime = (ms) => { const s = Math.floor(ms / 1000); return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class HttpError extends Error {
+  constructor(status, msg) { super(msg); this.status = status; }
+}
+async function api(method, path, body, headers = {}) {
+  const init = { method, headers: { "X-Cam": "1", ...headers } };
+  if (body !== undefined) {
+    if (body instanceof Uint8Array || body instanceof Blob) init.body = body;
+    else { init.body = JSON.stringify(body); init.headers["Content-Type"] = "application/json"; }
+  }
+  const r = await fetch(path, init);
+  let j = {};
+  try { j = await r.json(); } catch {}
+  if (r.status === 401) { notPaired(); throw new HttpError(401, "not paired"); }
+  if (!r.ok) throw new HttpError(r.status, j.error || `HTTP ${r.status}`);
+  return j;
+}
+const retryable = (e) => !(e instanceof HttpError) || e.status >= 500 || e.status === 408 || e.status === 429;
+
+// Retry forever on network trouble (waits for the phone to come back online); give up on real errors.
+async function withRetry(fn, onWait) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await fn(); }
+    catch (e) {
+      if (!retryable(e)) throw e;
+      onWait && onWait(e);
+      const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
+      await Promise.race([sleep(delay), new Promise((r) => window.addEventListener("online", r, { once: true }))]);
+    }
+  }
+}
+
+let netTrouble = false;
+const markTrouble = () => { netTrouble = true; };
+
+// ------------------------------------------------------------------ uploader
+
+// One growing file (a recording part, or a picked file) going to R2 as a multipart upload.
+const uploaders = new Set();
+
+class StreamUploader {
+  constructor({ prefix, path, mime, clientTime }) {
+    Object.assign(this, { prefix, path, mime, clientTime });
+    this.chunks = [];          // Uint8Array pieces not yet cut into a part
+    this.chunkBytes = 0;
+    this.queue = [];           // { n, data, last }
+    this.inFlight = 0;         // bytes of the part being sent
+    this.etags = [];
+    this.nextPart = 1;
+    this.totalBytes = 0;
+    this.finished = false;
+    this.cancelled = false;
+    this.error = null;
+    this.chain = Promise.resolve();
+    this.done = new Promise((res, rej) => { this._res = res; this._rej = rej; });
+    this.done.catch(() => {});
+    uploaders.add(this);
+    this.created = withRetry(() => api("POST", "/api/uploads", {
+      prefix, path, mime, part_size: PART_SIZE, client_time: clientTime,
+    }), markTrouble).then((j) => { this.id = j.id; this.key = j.key; return j; });
+    this.created.catch((e) => this.fail(e));
+    this.loop();
+  }
+
+  get waitingBytes() {
+    return this.chunkBytes + this.queue.reduce((s, p) => s + p.data.byteLength, 0) + this.inFlight;
+  }
+
+  // MediaRecorder hands us Blobs; turn them into plain memory (never disk) in order.
+  pushBlob(blob) {
+    if (!blob || !blob.size) return;
+    this.chain = this.chain.then(() => blob.arrayBuffer()).then((buf) => this.push(new Uint8Array(buf)));
+  }
+
+  push(bytes) {
+    if (this.cancelled || this.finished) return;
+    this.chunks.push(bytes);
+    this.chunkBytes += bytes.byteLength;
+    this.totalBytes += bytes.byteLength;
+    while (this.chunkBytes >= PART_SIZE) this.cut(PART_SIZE, false);
+    this.kick();
+  }
+
+  cut(size, last) {
+    const part = new Uint8Array(size);
+    let off = 0;
+    while (off < size) {
+      const c = this.chunks[0];
+      const take = Math.min(c.byteLength, size - off);
+      part.set(take === c.byteLength ? c : c.subarray(0, take), off);
+      off += take;
+      if (take === c.byteLength) this.chunks.shift();
+      else this.chunks[0] = c.subarray(take);   // keeps the rest; the original buffer is freed once fully consumed
+    }
+    this.chunkBytes -= size;
+    this.queue.push({ n: this.nextPart++, data: part, last });
+  }
+
+  // Call when the recorder has stopped: sends the remainder as the (smaller) last part, then completes.
+  finish() {
+    this.chain = this.chain.then(() => {
+      if (this.cancelled) return;
+      this.finished = true;
+      if (this.chunkBytes > 0) this.cut(this.chunkBytes, true);
+      this.kick();
+    });
+    return this.done;
+  }
+
+  kick() { if (this._wake) { const w = this._wake; this._wake = null; w(); } }
+
+  async loop() {
+    try {
+      await this.created;
+      while (!this.cancelled) {
+        if (!this.queue.length) {
+          if (this.finished) break;
+          await new Promise((r) => (this._wake = r));
+          continue;
+        }
+        const p = this.queue[0];
+        this.inFlight = p.data.byteLength;
+        this.queue.shift();
+        const res = await withRetry(() => api("PUT", `/api/uploads/${this.id}/parts/${p.n}${p.last ? "?last=1" : ""}`, p.data,
+          { "Content-Type": "application/octet-stream" }), markTrouble);
+        if (this.cancelled) break;
+        this.etags.push({ partNumber: res.partNumber, etag: res.etag });
+        this.inFlight = 0;       // R2 confirmed it: drop our copy
+        p.data = null;
+        netTrouble = false;
+      }
+      if (this.cancelled) return;
+      if (!this.etags.length) {                // recorder produced nothing
+        await api("DELETE", `/api/uploads/${this.id}`).catch(() => {});
+        this._res({ key: null, size: 0 });
+      } else {
+        const out = await withRetry(() => api("POST", `/api/uploads/${this.id}/complete`, { parts: this.etags }), markTrouble);
+        this._res(out);
+      }
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.inFlight = 0;
+      if (!this.error && !this.cancelled) uploaders.delete(this);
+    }
+  }
+
+  fail(e) {
+    if (this.error || this.cancelled) return;
+    this.error = e;
+    this.queue = []; this.chunks = []; this.chunkBytes = 0;
+    this._rej(e);
+    uploaders.delete(this);
+    showBanner(`Upload failed: ${e.message}`);
+  }
+
+  // Throw this part away: drop memory, abort the R2 upload or delete the finished file.
+  async cancel() {
+    this.cancelled = true;
+    this.queue = []; this.chunks = []; this.chunkBytes = 0; this.inFlight = 0;
+    uploaders.delete(this);
+    this.kick();
+    try {
+      await this.created;
+      await withRetry(() => api("DELETE", `/api/uploads/${this.id}`), markTrouble);
+    } catch {}
+  }
+}
+
+// Small files in one request.
+async function putSmall(prefix, path, data, mime, clientTime) {
+  const qs = new URLSearchParams({ prefix, path, client_time: clientTime || "" });
+  return withRetry(() => api("PUT", `/api/objects?${qs}`, data, { "Content-Type": mime || "application/octet-stream" }), markTrouble);
+}
+
+// ------------------------------------------------------------------ media
+
+let me = null;
+let stream = null;
+let videoMime = "", audioMime = "";
+
+function pickMime(list) {
+  if (!window.MediaRecorder) return "";
+  return list.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+}
+function extFor(mime) {
+  if (mime.startsWith("video/mp4")) return "mp4";
+  if (mime.startsWith("audio/mp4")) return "m4a";
+  if (mime.includes("webm")) return mime.startsWith("audio") ? "webm" : "webm";
+  if (mime.includes("ogg")) return "ogg";
+  return "bin";
+}
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  const h = settings.res;
+  const w = Math.round(h * 16 / 9);
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: settings.facing, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } },
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 },
+  });
+  const v = $("preview");
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+  app.classList.toggle("mirror", settings.facing === "user");
+  startMeter();
+  const vt = stream.getVideoTracks()[0];
+  if (vt) {
+    vt.addEventListener("ended", () => interrupted("The camera stopped."));
+    vt.addEventListener("mute", () => { if (state === "recording" && mode === "video") interrupted("The camera was interrupted."); });
+  }
+  const s = vt && vt.getSettings ? vt.getSettings() : {};
+  $("codecInfo").textContent = `Recording as ${extFor(videoMime).toUpperCase()} (${videoMime || "unsupported"}), camera ${s.width || "?"}×${s.height || "?"} @ ${Math.round(s.frameRate || 0) || "?"} fps.`;
+}
+
+let meterCtx = null;
+function startMeter() {
+  try {
+    if (meterCtx) meterCtx.close();
+    meterCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = meterCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+    const an = meterCtx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const tick = () => {
+      if (mode === "audio") {
+        an.getByteTimeDomainData(buf);
+        let peak = 0;
+        for (const x of buf) peak = Math.max(peak, Math.abs(x - 128));
+        $("meterFill").style.width = Math.min(100, (peak / 128) * 140) + "%";
+      }
+      requestAnimationFrame(tick);
+    };
+    tick();
+  } catch {}
+}
+
+// ------------------------------------------------------------------ recording
+
+let state = "idle";            // idle | recording | paused
+let mode = "video";            // video | audio
+let session = null;            // { path, mode, started, parts: [...] }
+let current = null;            // { rec, up, part }
+let wakeLock = null;
+let lastFinishedSession = null;
+
+function setState(s) {
+  state = s;
+  app.dataset.state = s;
+  const idle = s === "idle", rec = s === "recording", paused = s === "paused";
+  $("btnNotes").hidden = rec;
+  $("btnPause").hidden = !rec;
+  $("btnUpload").hidden = !idle;
+  $("btnDone").hidden = idle;
+  $("btnDeleteLast").hidden = !(paused && session && session.parts.some((p) => !p.deleted));
+  $("btnFlip").disabled = !idle;
+  $("shutter").setAttribute("aria-label", rec ? "Pause" : paused ? "Resume" : "Record");
+  updateTimer();
+  tpOnState();
+}
+
+function keptMs() {
+  if (!session) return 0;
+  let ms = 0;
+  for (const p of session.parts) if (!p.deleted) ms += (p.endedMs || Date.now()) - p.startedMs;
+  return ms;
+}
+function updateTimer() {
+  $("timer").textContent = fmtTime(keptMs());
+  const kept = session ? session.parts.filter((p) => !p.deleted).length : 0;
+  $("partLabel").textContent = session && kept > 0 ? `part ${kept}` : "";
+}
+setInterval(() => { if (state === "recording") updateTimer(); }, 250);
+
+async function startSession() {
+  const st = stamp();
+  session = {
+    path: `${st.date}/${st.time}_${mode}_${slug(me && me.name)}`,
+    mode,
+    startedIso: st.iso,
+    parts: [],
+    voiceNotes: [],
+    mime: mode === "video" ? videoMime : audioMime,
+  };
+  await acquireWakeLock();
+  showBanner("Keep the screen on and stay in this tab. Locking the phone or switching apps stops the recording.", 5000);
+  startPart();
+}
+
+function startPart() {
+  const isVideo = session.mode === "video";
+  const mime = isVideo ? videoMime : audioMime;
+  if (!mime) { showBanner("This browser can't record here."); return; }
+  const src = isVideo ? stream : new MediaStream(stream.getAudioTracks());
+  const opts = { mimeType: mime, audioBitsPerSecond: 128000 };
+  if (isVideo) opts.videoBitsPerSecond = Number(settings.bitrate);
+  let rec;
+  try { rec = new MediaRecorder(src, opts); }
+  catch (e) { showBanner("Could not start recording: " + e.message); return; }
+
+  const st = stamp();
+  const n = session.parts.length + 1;
+  const part = {
+    n, startedIso: st.iso, startedMs: Date.now(), endedMs: null, deleted: false,
+    path: `${session.path}/part-${pad(n)}_${st.time}.${extFor(mime)}`,
+  };
+  const up = new StreamUploader({ prefix: "camera", path: part.path, mime, clientTime: st.iso });
+  part.up = up;
+  session.parts.push(part);
+  rec.ondataavailable = (e) => up.pushBlob(e.data);
+  rec.onstop = () => { up.finish(); };
+  rec.onerror = (e) => interrupted("Recording error: " + (e.error && e.error.message || "unknown"));
+  rec.start(1000);            // a chunk every second, so little is ever held back
+  current = { rec, up, part };
+  setState("recording");
+}
+
+function stopPart() {
+  if (!current) return;
+  const { rec, part } = current;
+  part.endedMs = Date.now();
+  part.endedIso = isoLocal(new Date(part.endedMs));
+  if (rec.state !== "inactive") rec.stop();
+  current = null;
+}
+
+function pause() {
+  if (state !== "recording") return;
+  stopPart();
+  setState("paused");
+}
+
+function resume() {
+  if (state !== "paused") return;
+  startPart();
+}
+
+async function deleteLastPart() {
+  if (!session) return;
+  const p = [...session.parts].reverse().find((x) => !x.deleted);
+  if (!p) return;
+  p.deleted = true;
+  p.up.cancel();
+  showBanner(`Deleted part ${p.n}.`, 2000);
+  updateTimer();
+  setState(state);
+}
+
+async function finishSession() {
+  if (!session) return;
+  stopPart();
+  const s = session;
+  session = null;
+  setState("idle");
+  releaseWakeLock();
+  lastFinishedSession = s;
+  await writeSessionJson(s);
+}
+
+function sessionJson(s) {
+  return {
+    mode: s.mode,
+    device: me && me.name,
+    started_at: s.startedIso,
+    mime: s.mime,
+    bitrate: s.mode === "video" ? Number(settings.bitrate) : 128000,
+    parts: s.parts.map((p) => ({
+      part: p.n, file: p.path.split("/").pop(), started_at: p.startedIso, ended_at: p.endedIso || null,
+      duration_s: p.endedMs ? +((p.endedMs - p.startedMs) / 1000).toFixed(2) : null, deleted: p.deleted,
+    })),
+    voice_notes: s.voiceNotes,
+    teleprompter_script: tpText() || null,
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+}
+async function writeSessionJson(s) {
+  const data = new TextEncoder().encode(JSON.stringify(sessionJson(s), null, 2));
+  try { await putSmall("camera", `${s.path}/session.json`, data, "application/json", isoLocal(new Date())); }
+  catch (e) { showBanner("Could not save recording info: " + e.message); }
+}
+
+function interrupted(msg) {
+  if (state === "recording") {
+    pause();
+    showBanner(msg + " Recording paused; everything so far is kept.");
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (state === "recording") interrupted("You left the app.");
+  } else if (session) {
+    acquireWakeLock();
+  }
+});
+
+window.addEventListener("beforeunload", (e) => {
+  if (state !== "idle" || totalWaiting() > 0) { e.preventDefault(); e.returnValue = ""; }
+});
+
+async function acquireWakeLock() {
+  try {
+    if ("wakeLock" in navigator && !wakeLock) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+  } catch {}
+}
+function releaseWakeLock() { if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } }
+
+// ------------------------------------------------------------------ status line
+
+const fileJobs = new Set();   // { name, sent, size }
+
+function totalWaiting() {
+  let b = 0;
+  for (const u of uploaders) b += u.waitingBytes;
+  return b;
+}
+function updateStatus() {
+  const el = $("status"), txt = $("statusText");
+  const waiting = totalWaiting();
+  const files = [...fileJobs];
+  el.className = "";
+  let parts = [];
+  if (!navigator.onLine) parts.push("Offline");
+  if (waiting > 0) parts.push(`⬆ ${mb(waiting)} waiting`);
+  if (files.length) {
+    const sent = files.reduce((s, f) => s + f.sent, 0), size = files.reduce((s, f) => s + f.size, 0);
+    parts.push(`${files.length} file${files.length > 1 ? "s" : ""} ${size ? Math.floor((sent / size) * 100) : 0}%`);
+  }
+  if (!parts.length) {
+    txt.textContent = everUploaded ? "✓ All uploaded" : "Ready";
+    el.className = everUploaded ? "ok" : "";
+    return;
+  }
+  if (waiting > settings.warnMB * 1048576) {
+    el.className = "bad";
+    parts.push("upload is falling behind");
+  } else if (!navigator.onLine || netTrouble) {
+    el.className = "warn";
+  }
+  txt.textContent = parts.join(" · ");
+}
+let everUploaded = false;
+setInterval(() => { if (uploaders.size || fileJobs.size) everUploaded = true; updateStatus(); }, 500);
+window.addEventListener("online", updateStatus);
+window.addEventListener("offline", updateStatus);
+
+let bannerTimer = null;
+function showBanner(text, ms = 6000) {
+  const b = $("banner");
+  b.textContent = text;
+  b.hidden = false;
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => (b.hidden = true), ms);
+}
+$("banner").addEventListener("click", () => ($("banner").hidden = true));
+
+// ------------------------------------------------------------------ picked files
+
+async function uploadFile(file) {
+  const when = new Date(file.lastModified || Date.now());
+  const st = stamp(when);
+  const clean = file.name.replace(/[^A-Za-z0-9._-]+/g, "_").slice(-80) || "file";
+  const path = `${st.date}/${st.time}_${slug(me && me.name)}_${clean}`;
+  const job = { name: file.name, sent: 0, size: file.size };
+  fileJobs.add(job);
+  try {
+    if (file.size <= SINGLE_PUT_MAX) {
+      await putSmall("uploads", path, file, file.type, st.iso);
+      job.sent = file.size;
+    } else {
+      // Read straight from the picked file in exact part-size slices.
+      const j = await withRetry(() => api("POST", "/api/uploads", { prefix: "uploads", path, mime: file.type, part_size: PART_SIZE, client_time: st.iso }), markTrouble);
+      const etags = [];
+      const count = Math.ceil(file.size / PART_SIZE);
+      for (let n = 1; n <= count; n++) {
+        const slice = file.slice((n - 1) * PART_SIZE, Math.min(file.size, n * PART_SIZE));
+        const res = await withRetry(() => api("PUT", `/api/uploads/${j.id}/parts/${n}${n === count ? "?last=1" : ""}`, slice,
+          { "Content-Type": "application/octet-stream" }), markTrouble);
+        etags.push({ partNumber: res.partNumber, etag: res.etag });
+        job.sent += slice.size;
+      }
+      await withRetry(() => api("POST", `/api/uploads/${j.id}/complete`, { parts: etags }), markTrouble);
+    }
+    showBanner(`Uploaded ${file.name}`, 2500);
+  } catch (e) {
+    showBanner(`Could not upload ${file.name}: ${e.message}`);
+  } finally {
+    fileJobs.delete(job);
+    everUploaded = true;
+  }
+}
+$("btnUpload").addEventListener("click", () => $("filePick").click());
+$("filePick").addEventListener("change", async (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  for (const f of files) await uploadFile(f);
+});
+
+// ------------------------------------------------------------------ notes
+
+let voice = null;   // { rec, chunks, started }
+
+function voiceTargetText() {
+  const s = session || lastFinishedSession;
+  if (!s) return "No recording yet: the voice note is saved on its own.";
+  const t = s.startedIso.slice(11, 16);
+  return `Will be attached to the ${s.mode} recording from ${t}${session ? " (in progress)" : ""}.`;
+}
+
+async function toggleVoice() {
+  const btn = $("btnVoice");
+  if (voice) {
+    voice.rec.stop();
+    return;
+  }
+  if (!audioMime) { showBanner("This browser can't record audio."); return; }
+  const target = session || lastFinishedSession;
+  const st = stamp();
+  const chunks = [];
+  const rec = new MediaRecorder(new MediaStream(stream.getAudioTracks()), { mimeType: audioMime, audioBitsPerSecond: 96000 });
+  voice = { rec, chunks, st, target };
+  let chain = Promise.resolve();
+  rec.ondataavailable = (e) => { if (e.data.size) chain = chain.then(() => e.data.arrayBuffer()).then((b) => chunks.push(new Uint8Array(b))); };
+  rec.onstop = async () => {
+    await chain;
+    voice = null;
+    btn.textContent = "● Record voice note";
+    btn.classList.remove("live");
+    const size = chunks.reduce((s, c) => s + c.byteLength, 0);
+    const data = new Uint8Array(size);
+    let off = 0;
+    for (const c of chunks) { data.set(c, off); off += c.byteLength; }
+    chunks.length = 0;
+    const ext = extFor(audioMime);
+    const path = target ? `${target.path}/voicenote_${st.time}.${ext}` : `${st.date}/${st.time}_${slug(me && me.name)}_voicenote.${ext}`;
+    const li = document.createElement("li");
+    li.textContent = `${st.iso.slice(11, 19)} · uploading…`;
+    $("voiceList").prepend(li);
+    try {
+      await putSmall(target ? "camera" : "notes", path, data, audioMime, st.iso);
+      li.textContent = `${st.iso.slice(11, 19)} · saved${target ? " with recording" : ""}`;
+      if (target) {
+        target.voiceNotes.push({ file: path.split("/").pop(), recorded_at: st.iso });
+        if (target !== session) await writeSessionJson(target);   // a live session writes its JSON when it finishes
+      }
+    } catch (e) {
+      li.textContent = `${st.iso.slice(11, 19)} · failed: ${e.message}`;
+    }
+  };
+  rec.start(1000);
+  btn.textContent = "■ Stop voice note";
+  btn.classList.add("live");
+}
+
+$("btnVoice").addEventListener("click", toggleVoice);
+$("noteText").value = localStorage.getItem("camNoteDraft") || "";
+$("noteText").addEventListener("input", () => localStorage.setItem("camNoteDraft", $("noteText").value));
+$("btnSaveNote").addEventListener("click", async () => {
+  const text = $("noteText").value.trim();
+  if (!text) return;
+  const st = stamp();
+  $("btnSaveNote").disabled = true;
+  $("noteMsg").textContent = "Saving…";
+  try {
+    await putSmall("notes", `${st.date}/${st.time}_${slug(me && me.name)}.md`, new TextEncoder().encode(`# Note ${st.iso}\n\n${text}\n`), "text/markdown", st.iso);
+    $("noteText").value = "";
+    localStorage.removeItem("camNoteDraft");
+    $("noteMsg").textContent = `Saved at ${st.iso.slice(11, 16)}.`;
+  } catch (e) {
+    $("noteMsg").textContent = "Could not save: " + e.message;
+  } finally {
+    $("btnSaveNote").disabled = false;
+  }
+});
+
+// ------------------------------------------------------------------ teleprompter
+
+let tpOn = false, tpRunning = false, tpY = 0, tpLast = 0;
+const tpText = () => localStorage.getItem("camScript") || "";
+
+function tpRender() {
+  $("prompterText").textContent = tpText() || "Tap Edit to add your script.";
+  $("prompterText").style.fontSize = settings.tpSize + "px";
+  $("tpSpeed").textContent = `speed ${settings.tpSpeed}`;
+  $("tpPlay").textContent = tpRunning ? "❚❚" : "▶";
+  $("tpPlay").classList.toggle("on", tpRunning);
+}
+function tpFrame(t) {
+  if (!tpRunning) return;
+  const dt = tpLast ? (t - tpLast) / 1000 : 0;
+  tpLast = t;
+  const max = Math.max(0, $("prompterText").scrollHeight - $("prompterViewport").clientHeight * 0.5);
+  tpY = Math.min(max, tpY + dt * settings.tpSpeed * 12);
+  $("prompterText").style.transform = `translateY(${-tpY}px)`;
+  requestAnimationFrame(tpFrame);
+}
+function tpSetRunning(on) {
+  if (on === tpRunning) return;
+  tpRunning = on;
+  tpLast = 0;
+  if (on) requestAnimationFrame(tpFrame);
+  tpRender();
+}
+// Scrolling follows the recording: starts with it, stops when paused.
+function tpOnState() { if (tpOn) tpSetRunning(state === "recording"); }
+
+$("btnPrompter").addEventListener("click", () => {
+  tpOn = !tpOn;
+  $("prompter").hidden = !tpOn;
+  $("btnPrompter").classList.toggle("on", tpOn);
+  if (!tpOn) tpSetRunning(false);
+  tpRender();
+});
+$("tpPlay").addEventListener("click", () => tpSetRunning(!tpRunning));
+$("prompterViewport").addEventListener("click", () => tpSetRunning(!tpRunning));
+$("tpSlower").addEventListener("click", () => { settings.tpSpeed = Math.max(1, settings.tpSpeed - 1); saveSettings(); tpRender(); });
+$("tpFaster").addEventListener("click", () => { settings.tpSpeed = Math.min(15, settings.tpSpeed + 1); saveSettings(); tpRender(); });
+$("tpSmaller").addEventListener("click", () => { settings.tpSize = Math.max(16, settings.tpSize - 4); saveSettings(); tpRender(); });
+$("tpBigger").addEventListener("click", () => { settings.tpSize = Math.min(64, settings.tpSize + 4); saveSettings(); tpRender(); });
+$("tpRestart").addEventListener("click", () => { tpY = 0; $("prompterText").style.transform = "translateY(0)"; });
+$("tpEdit").addEventListener("click", () => { $("scriptText").value = tpText(); openSheet("scriptSheet"); });
+$("scriptText").addEventListener("input", () => { localStorage.setItem("camScript", $("scriptText").value); tpRender(); });
+
+// ------------------------------------------------------------------ sheets, settings, guests
+
+function openSheet(id) { $(id).hidden = false; }
+document.querySelectorAll(".sheet").forEach((sh) => {
+  sh.addEventListener("click", (e) => { if (e.target === sh || e.target.hasAttribute("data-close")) sh.hidden = true; });
+});
+
+$("btnNotes").addEventListener("click", () => { $("voiceTarget").textContent = voiceTargetText(); openSheet("notesSheet"); });
+$("btnSettings").addEventListener("click", () => openSheet("settingsSheet"));
+
+$("setBitrate").value = String(settings.bitrate);
+$("setRes").value = String(settings.res);
+$("setWarn").value = String(settings.warnMB);
+$("setBitrate").addEventListener("change", (e) => { settings.bitrate = Number(e.target.value); saveSettings(); });
+$("setWarn").addEventListener("change", (e) => { settings.warnMB = Number(e.target.value); saveSettings(); });
+$("setRes").addEventListener("change", async (e) => {
+  settings.res = Number(e.target.value); saveSettings();
+  if (state === "idle") await openCamera().catch((err) => showBanner("Camera: " + err.message));
+});
+
+let guestSeconds = 86400;
+document.querySelectorAll("#guestLen .chip").forEach((c) => c.addEventListener("click", () => {
+  document.querySelectorAll("#guestLen .chip").forEach((x) => x.classList.toggle("on", x === c));
+  $("guestCustom").hidden = c.dataset.sec !== "custom";
+  guestSeconds = c.dataset.sec === "custom" ? "custom" : Number(c.dataset.sec);
+}));
+$("btnGuest").addEventListener("click", async () => {
+  const seconds = guestSeconds === "custom" ? Number($("guestNum").value) * Number($("guestUnit").value) : guestSeconds;
+  $("btnGuest").disabled = true;
+  try {
+    const j = await api("POST", "/api/guest-codes", { seconds, label: $("guestLabel").value });
+    $("guestOut").hidden = false;
+    $("guestCode").textContent = j.code;
+    const days = j.access_seconds / 86400;
+    const len = days >= 1 ? `${+days.toFixed(1)} day${days === 1 ? "" : "s"}` : `${Math.round(j.access_seconds / 3600)} hours`;
+    $("guestInfo").textContent = `Use within 30 minutes (by ${new Date(j.redeem_by * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}). Gives ${len} of access${j.label ? ` for ${j.label}` : ""}. Single use.`;
+  } catch (e) {
+    showBanner(e.message);
+  } finally {
+    $("btnGuest").disabled = false;
+  }
+});
+
+// ------------------------------------------------------------------ controls
+
+$("shutter").addEventListener("click", async () => {
+  if (state === "idle") await startSession();
+  else if (state === "recording") pause();
+  else if (state === "paused") resume();
+});
+$("btnPause").addEventListener("click", pause);
+$("btnDone").addEventListener("click", finishSession);
+$("btnDeleteLast").addEventListener("click", deleteLastPart);
+$("btnFlip").addEventListener("click", async () => {
+  if (state !== "idle") return;
+  settings.facing = settings.facing === "user" ? "environment" : "user";
+  saveSettings();
+  await openCamera().catch((e) => showBanner("Camera: " + e.message));
+});
+document.querySelectorAll(".mode").forEach((b) => b.addEventListener("click", () => {
+  if (state !== "idle") return;
+  mode = b.dataset.mode;
+  app.dataset.mode = mode;
+  document.querySelectorAll(".mode").forEach((x) => x.classList.toggle("on", x === b));
+}));
+
+function notPaired() {
+  if (state !== "idle") return;     // never yank the page mid-recording
+  location.replace("/pair");
+}
+
+// ------------------------------------------------------------------ start
+
+(async function init() {
+  sessionStorage.removeItem("camReloaded");
+  videoMime = pickMime([
+    "video/mp4;codecs=avc1.640028,mp4a.40.2",
+    "video/mp4;codecs=avc1.4d0028,mp4a.40.2",
+    "video/mp4;codecs=avc1.42E01F,mp4a.40.2",
+    "video/mp4",
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+  ]);
+  audioMime = pickMime(["audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/webm;codecs=opus", "audio/webm"]);
+  tpRender();
+  setState("idle");
+  updateStatus();
+  try {
+    me = await api("GET", "/api/me");
+    $("whoami").textContent = me.role === "owner"
+      ? `This device: ${me.name} (owner).`
+      : `Guest access until ${new Date(me.expires_at * 1000).toLocaleString()}.`;
+    $("guestSection").hidden = me.role !== "owner";
+  } catch { return; }
+  try {
+    await openCamera();
+  } catch (e) {
+    showBanner("Camera or microphone blocked: " + e.message + ". Allow access in the browser settings and reload.", 15000);
+  }
+})();
+
+// Test hook (used by the automated browser test only; harmless otherwise).
+window.__cam = { get state() { return state; }, totalWaiting, uploaders, get session() { return session; }, get last() { return lastFinishedSession; }, get mimes() { return { videoMime, audioMime }; } };

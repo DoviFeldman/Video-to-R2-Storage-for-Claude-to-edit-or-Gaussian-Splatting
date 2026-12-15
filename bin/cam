@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Owner CLI for the camera site. Usage: cam pair <name> | cam unpair <name> | cam list-devices | cam codes  [--local]
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+[ -d /opt/node22/bin ] && export PATH=/opt/node22/bin:$PATH   # wrangler needs Node 22+
+NODE=node
+exec "$NODE" "$DIR/cam.mjs" "$@"
