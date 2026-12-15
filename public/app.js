@@ -257,7 +257,11 @@ function extFor(mime) {
 async function openCamera() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   // Software encoders can't keep up with 1080p on phones: cap them at 720p.
-  const h = isSoftwareCodec(videoMime) && /Android|Mobile/.test(navigator.userAgent) ? Math.min(settings.res, 720) : settings.res;
+  const mobile = /Android|Mobile/.test(navigator.userAgent);
+  let h = settings.res;
+  if (mobile && isSoftwareCodec(videoMime)) h = Math.min(h, 720);
+  // Set when this phone's hardware encoder refused 1080p (see recoverFromEncoderError).
+  if (mobile && !isSoftwareCodec(videoMime) && localStorage.getItem("camHwCap")) h = Math.min(h, Number(localStorage.getItem("camHwCap")));
   const w = Math.round(h * 16 / 9);
   stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: settings.facing, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } },
@@ -375,20 +379,57 @@ function startPart() {
   const up = new StreamUploader({ prefix: "camera", path: part.path, mime, clientTime: st.iso });
   part.up = up;
   session.parts.push(part);
-  let chunkCount = 0;
+  let chunkCount = 0, bytes = 0;
   rec.ondataavailable = (e) => {
     chunkCount++;
+    bytes += e.data.size;
     if (chunkCount <= 3 || chunkCount % 15 === 0) diag(`chunk ${chunkCount} ${e.data.size} B part ${n}`);
     up.pushBlob(e.data);
   };
-  rec.onstop = () => { localStorage.removeItem("camRecording"); diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
-  rec.onerror = (e) => { diag("recorder error: " + (e.error && (e.error.name + " " + e.error.message) || "unknown")); interrupted("Recording error: " + (e.error && e.error.message || "unknown")); };
+  rec.onstop = () => { if (!current || current.part === part) localStorage.removeItem("camRecording"); diag(`recorder stopped part ${n} after ${chunkCount} chunks`); up.finish(); };
+  rec.onerror = (e) => {
+    const why = e.error && (e.error.name + " " + e.error.message) || "unknown";
+    diag("recorder error: " + why);
+    // Refused right at the start with nothing recorded: the phone can't encode this
+    // format/size. Quietly try the next option and keep recording.
+    if (bytes === 0 && Date.now() - part.startedMs < 4000 && current && current.part === part) recoverFromEncoderError(part, mime);
+    else interrupted("Recording error: " + (e.error && e.error.message || "unknown"));
+  };
   diag(`start part ${n}: ${mime} ${opts.videoBitsPerSecond || ""} bps`);
   localStorage.setItem("camRecording", mime);
   try { rec.start(1000); }   // a chunk every second, so little is ever held back
   catch (e) { diag("rec.start failed: " + e.message); showBanner("Could not start recording: " + e.message); }
   current = { rec, up, part };
   setState("recording");
+}
+
+let startRetries = 0;
+async function recoverFromEncoderError(part, mime) {
+  current = null;
+  session.parts = session.parts.filter((p) => p !== part);
+  part.up.cancel();
+  localStorage.removeItem("camRecording");
+  if (++startRetries > 3) {
+    setState("paused");
+    showBanner("This phone couldn't start recording. Try another option in Settings → Recording format.", 10000);
+    return;
+  }
+  const hw = !isSoftwareCodec(mime);
+  const s = stream.getVideoTracks()[0] ? stream.getVideoTracks()[0].getSettings() : {};
+  const shortSide = Math.min(s.width || 0, s.height || 0);
+  if (hw && shortSide > 720 && !localStorage.getItem("camHwCap")) {
+    // Many phone video chips can't do tall portrait 1080p but can do 720p.
+    localStorage.setItem("camHwCap", "720");
+    diag(`encoder refused ${mime} at ${s.width}x${s.height}; retrying the same format at 720p`);
+  } else {
+    const family = [WEBM_H264, WEBM_SOFT, MP4_VIDEO].find((f) => f.includes(mime)) || [mime];
+    localStorage.setItem("camBadMimes", JSON.stringify([...new Set([...badMimes(), ...family])]));
+    chooseFormats();
+    diag(`encoder refused ${mime}; switching to ${videoMime}`);
+  }
+  session.mime = videoMime;
+  try { await openCamera(); } catch (e) { diag("camera reopen failed: " + e.message); }
+  startPart();
 }
 
 function stopPart() {
@@ -721,6 +762,7 @@ $("setFormat").value = settings.format;
 $("setFormat").addEventListener("change", async (e) => {
   settings.format = e.target.value; saveSettings();
   localStorage.removeItem("camBadMimes");    // a manual choice resets the crash guard
+  localStorage.removeItem("camHwCap");
   chooseFormats();
   if (state === "idle") await openCamera().catch(() => {});
 });
@@ -822,6 +864,10 @@ function crashGuardCheck() {
 
 (async function init() {
   sessionStorage.removeItem("camReloaded");
+  if (localStorage.getItem("camFormatVer") !== "2") {
+    localStorage.removeItem("camBadMimes"); localStorage.removeItem("camHwCap");
+    localStorage.setItem("camFormatVer", "2");
+  }
   crashGuardCheck();
   chooseFormats();
   tpRender();

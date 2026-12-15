@@ -87,6 +87,8 @@ This took real-phone testing to get right:
 
 So the order is: Apple devices use MP4 (H.264). Everything else uses H.264-in-WebM, then VP8 (capped at 720p so the CPU can keep up), then MP4.
 
+**Encoder refusals:** some phone video chips refuse a format at a certain size. The test phone's chip accepted H.264 but refused it at 1080×1920 ("encoder configuration not supported"). When a recording fails right at the start with nothing recorded, the page quietly retries without you tapping again: first the same format at 720p, then the next format. It remembers what worked for next time. `test/encoder-refusal.mjs` simulates both cases.
+
 **Crash guard:** while a recording runs, the page notes the format in local storage, and clears the note when the recorder stops or the tab closes normally. If a visit starts and the note is still there, the last recording crashed. The page then skips that whole format family (every spelling of H.264-in-WebM, for example) and shows a short message. Choosing a format by hand in Settings resets this.
 
 ## Diagnostics
